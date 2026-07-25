@@ -11,5 +11,6 @@
 
 pub mod game;
 pub mod ghost;
+pub mod level;
 pub mod maze;
 pub mod ui;

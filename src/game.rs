@@ -2,6 +2,7 @@
 //! dependency, so every rule below is exercised by plain unit tests.
 
 use crate::ghost::{Ghost, GhostName, GhostState, Mode, Rng, Steering};
+use crate::level::Level;
 use crate::maze::{Direction, Maze, Position, Tile};
 
 pub const PELLET_SCORE: u32 = 10;
@@ -11,19 +12,24 @@ pub const STARTING_LIVES: u8 = 3;
 /// Base speed in tiles per second at 100%.
 ///
 /// The arcade speeds are ratios of an internal constant the research could not
-/// verify, so this base is ours to pick; only the ratios below are sourced.
+/// verify, so this base is ours to pick; only the per-level ratios in
+/// [`crate::level`] are sourced.
 pub const BASE_TILES_PER_SECOND: f64 = 10.0;
-/// Level-1 speed ratios from the Dossier tables.
-pub const PLAYER_SPEED: f64 = 0.80;
-const GHOST_SPEED: f64 = 0.75;
-const GHOST_TUNNEL_SPEED: f64 = 0.40;
-const GHOST_FRIGHTENED_SPEED: f64 = 0.50;
 /// Eyes racing home. The Dossier gives no ratio for this one, so it is our
 /// choice: comfortably faster than a hunting ghost, as the arcade eyes look.
 const GHOST_RETURNING_SPEED: f64 = 1.50;
 
-/// How long a power pellet frightens the gang, on level 1 (Dossier Table A.1).
-pub const FRIGHTENED_SECONDS: f64 = 6.0;
+/// How long "READY!" holds before a level begins.
+///
+/// The three interlude lengths below are ours, not the Dossier's: they exist so
+/// the player can read what just happened. The death pause matters most — at
+/// level 5 speeds, an instantaneous death reads as the game cheating.
+pub const READY_SECONDS: f64 = 2.0;
+/// How long the game holds after a death, before the board resets.
+pub const DYING_SECONDS: f64 = 1.5;
+/// How long a cleared board is shown before the next level restocks it.
+pub const LEVEL_CLEARED_SECONDS: f64 = 2.0;
+
 /// The tail of frightened mode during which the ghosts blink a warning.
 pub const FRIGHTENED_WARNING_SECONDS: f64 = 2.0;
 /// Blinks per second during that warning.
@@ -34,12 +40,15 @@ pub const GHOST_BASE_SCORE: u32 = 200;
 /// the game and shows it; we keep playing, so it is brief.
 pub const BOUNTY_SECONDS: f64 = 1.0;
 
-/// Cruise Elroy speeds. The research gives the dot thresholds but not the
-/// ratios, so these two are our own choice: a bit above normal, then a bit more.
-const ELROY1_SPEED: f64 = 0.85;
-const ELROY2_SPEED: f64 = 0.95;
-const ELROY1_DOTS: u32 = 20;
-const ELROY2_DOTS: u32 = 10;
+/// Cruise Elroy speed boosts, added to the level's ghost speed.
+///
+/// The research gives the dot thresholds but not the ratios, so the size of the
+/// boost is ours: it reproduces level 1's sourced 0.75 → 0.85 → 0.95 as a pair of
+/// increments. Expressing it as a boost rather than an absolute speed is what
+/// keeps it a boost at every level — at level 5 a normal ghost already runs at
+/// 0.95, so a fixed 0.85 would have quietly made Elroy the *slowest* ghost.
+const ELROY1_BOOST: f64 = 0.10;
+const ELROY2_BOOST: f64 = 0.20;
 
 /// Fixed seed for the frightened-wander PRNG. The arcade used a PRNG too, so a
 /// fixed seed is both authentic and what makes a session reproducible.
@@ -62,17 +71,28 @@ const SCHEDULE: [(Mode, f64); 7] = [
     (Mode::Scatter, 1.0 / 60.0),
 ];
 
-/// Player steps per second — one [`Game::tick`] is one player step, so this is
-/// also the tick rate the caller should drive.
-pub fn steps_per_second() -> f64 {
-    BASE_TILES_PER_SECOND * PLAYER_SPEED
-}
-
+/// Where the game is in the loop of level, death and restock.
+///
+/// The three interlude states freeze everything and run down a clock. They are
+/// what turn "you died" and "you cleared it" from a jump-cut into something a
+/// player can actually read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GameState {
+    /// "READY!" before a level or after a death. Nothing moves.
+    Ready,
     Playing,
-    Won,
+    /// Caught. Held on the tile it happened on, so you can see what got you.
+    Dying,
+    /// Board cleared. Held before the next level restocks it.
+    LevelCleared,
     GameOver,
+}
+
+impl GameState {
+    /// Whether this state is an interlude running down a clock.
+    pub const fn is_interlude(self) -> bool {
+        matches!(self, Self::Ready | Self::Dying | Self::LevelCleared)
+    }
 }
 
 /// What a single [`Game::tick`] produced.
@@ -102,6 +122,15 @@ pub struct Player {
 #[derive(Clone, Debug)]
 pub struct Game {
     pub maze: Maze,
+    /// The board as it was declared, kept so clearing a level can restock it.
+    /// A level restock has to reuse *this* tilemap rather than the standard one,
+    /// or a game started on a custom maze would jump to the arcade maze.
+    initial_maze: Maze,
+    /// Which level's difficulty row is in force.
+    level: Level,
+    /// Seconds left on the current interlude; only meaningful while
+    /// [`GameState::is_interlude`].
+    pause_seconds: f64,
     pub player: Player,
     pub ghosts: Vec<Ghost>,
     pub score: u32,
@@ -139,6 +168,7 @@ impl Game {
     pub fn from_maze(maze: Maze) -> Self {
         let pellets_left = maze.edible_remaining();
         let start = maze.player_start();
+        let initial_maze = maze.clone();
         // A tilemap may declare fewer than four ghosts — the tiny mazes in the
         // tests declare none at all.
         let ghosts = maze
@@ -149,6 +179,10 @@ impl Game {
             .collect();
         Self {
             maze,
+            initial_maze,
+            level: Level::new(1),
+            // A level opens on its READY beat, not mid-stride.
+            pause_seconds: READY_SECONDS,
             player: Player {
                 pos: start,
                 facing: Direction::Left,
@@ -157,7 +191,7 @@ impl Game {
             ghosts,
             score: 0,
             lives: STARTING_LIVES,
-            state: GameState::Playing,
+            state: GameState::Ready,
             pellets_left,
             phase: 0,
             phase_seconds: 0.0,
@@ -173,6 +207,33 @@ impl Game {
 
     pub const fn pellets_left(&self) -> u32 {
         self.pellets_left
+    }
+
+    /// The difficulty row in force. `level().number` is what the HUD shows.
+    pub const fn level(&self) -> Level {
+        self.level
+    }
+
+    /// Player steps per second — one [`Game::tick`] is one player step, so this
+    /// is also the tick rate the caller must drive. **It changes with the level**,
+    /// so a caller has to re-read it rather than sample it once at startup.
+    pub fn steps_per_second(&self) -> f64 {
+        BASE_TILES_PER_SECOND * self.level.player_speed
+    }
+
+    /// Wall-clock seconds one tick represents, which is where every in-game
+    /// clock below gets its unit from.
+    fn seconds_per_tick(&self) -> f64 {
+        1.0 / self.steps_per_second()
+    }
+
+    /// Seconds left on the current interlude; zero when play is live.
+    pub const fn pause_seconds_left(&self) -> f64 {
+        if self.state.is_interlude() {
+            self.pause_seconds
+        } else {
+            0.0
+        }
     }
 
     /// The gang's current target mode.
@@ -222,8 +283,17 @@ impl Game {
 
     /// Turn the gang blue: reverse them, start the clock, reset the combo.
     /// Eyes already on their way home are not affected.
+    ///
+    /// From level 17 on the level's frightened duration is zero, and this does
+    /// nothing at all — the energizer still clears and scores, but the ghosts
+    /// never turn blue. Returning early is not an optimisation: setting the state
+    /// with a zero clock would strand all four as permanently edible, because the
+    /// clock never *expires* to turn them back.
     fn frighten(&mut self) {
-        self.frightened_seconds = FRIGHTENED_SECONDS;
+        if self.level.frightened_seconds <= 0.0 {
+            return;
+        }
+        self.frightened_seconds = self.level.frightened_seconds;
         self.ghosts_eaten = 0;
         for ghost in &mut self.ghosts {
             if ghost.state == GhostState::Returning {
@@ -247,7 +317,7 @@ impl Game {
     /// Whether Blinky is in Cruise Elroy. Suspended while any ghost is still in
     /// the house, and resumes once the last one leaves.
     pub fn elroy(&self) -> bool {
-        !self.ghosts.iter().any(|g| g.in_house) && self.pellets_left <= ELROY1_DOTS
+        !self.ghosts.iter().any(|g| g.in_house) && self.pellets_left <= self.level.elroy1_dots
     }
 
     /// Ask to turn. The turn is taken on the next tick it becomes legal.
@@ -258,8 +328,13 @@ impl Game {
     /// Advance one player step. Called on a fixed timer by the caller, so the
     /// game speed lives in the loop rather than in here.
     pub fn tick(&mut self) -> Outcome {
-        if self.state != GameState::Playing {
-            return Outcome::Nothing;
+        match self.state {
+            GameState::GameOver => return Outcome::Nothing,
+            // An interlude freezes the board and runs down its clock. Returning
+            // here is what makes the pauses pauses: no movement, no eating, no
+            // collisions, and none of the clocks below advance either.
+            state if state.is_interlude() => return self.tick_interlude(),
+            _ => {}
         }
 
         // Take a buffered turn as soon as it is legal, then keep travelling.
@@ -295,9 +370,79 @@ impl Game {
         outcome
     }
 
-    /// Reset to a brand-new game, restocking the board.
+    /// Reset to a brand-new game on the same tilemap, restocking the board.
     pub fn restart(&mut self) {
-        *self = Self::new();
+        *self = Self::from_maze(self.initial_maze.clone());
+    }
+
+    /// Run down an interlude clock, and do whatever comes next when it expires.
+    fn tick_interlude(&mut self) -> Outcome {
+        self.pause_seconds = (self.pause_seconds - self.seconds_per_tick()).max(0.0);
+        if self.pause_seconds > 0.0 {
+            return Outcome::Nothing;
+        }
+        match self.state {
+            GameState::Ready => self.state = GameState::Playing,
+            GameState::Dying => self.respawn(),
+            GameState::LevelCleared => self.advance_level(),
+            // `tick` only routes interludes here.
+            GameState::Playing | GameState::GameOver => {}
+        }
+        Outcome::Nothing
+    }
+
+    /// Begin a level, or resume one after a death, on its READY beat.
+    fn begin_ready(&mut self) {
+        self.state = GameState::Ready;
+        self.pause_seconds = READY_SECONDS;
+    }
+
+    /// Put the player and the gang back at their starting tiles, keeping the
+    /// board as it is. Shared by a death and by a fresh level.
+    fn reset_positions(&mut self) {
+        self.player.pos = self.maze.player_start();
+        self.player.facing = Direction::Left;
+        self.player.queued = None;
+        for ghost in &mut self.ghosts {
+            ghost.reset();
+        }
+        self.phase = 0;
+        self.phase_seconds = 0.0;
+        self.seconds_since_dot = 0.0;
+    }
+
+    /// The death pause is over: either the game ends, or the board resets and the
+    /// player gets a READY beat before the gang is let loose again.
+    fn respawn(&mut self) {
+        // Lives were already spent when the ghost made contact; this is only the
+        // decision about what the board does next.
+        if self.lives == 0 {
+            self.state = GameState::GameOver;
+            return;
+        }
+        self.reset_positions();
+        // The original switches to a global counter for the rest of the level.
+        self.global_counter = Some(0);
+        self.begin_ready();
+    }
+
+    /// The cleared-board pause is over: restock the same tilemap, step the
+    /// difficulty up, and keep the score and lives that got the player here.
+    fn advance_level(&mut self) {
+        self.level = Level::new(self.level.number + 1);
+        self.maze = self.initial_maze.clone();
+        self.pellets_left = self.maze.edible_remaining();
+
+        self.dots_eaten = 0;
+        // A new level is not the level the death happened on, so the house goes
+        // back to its per-level counters.
+        self.global_counter = None;
+        self.frightened_seconds = 0.0;
+        self.ghosts_eaten = 0;
+        self.bounty = None;
+
+        self.reset_positions();
+        self.begin_ready();
     }
 
     /// Whether the player may leave `from` in `dir`.
@@ -309,7 +454,7 @@ impl Game {
 
     /// Consume whatever the player is standing on.
     fn eat_here(&mut self) -> Outcome {
-        let seconds_per_tick = 1.0 / steps_per_second();
+        let seconds_per_tick = self.seconds_per_tick();
         let pos = self.player.pos;
         let outcome = match self.maze.tile(pos) {
             Tile::Pellet => {
@@ -335,7 +480,8 @@ impl Game {
             *count += 1;
         }
         if self.pellets_left == 0 {
-            self.state = GameState::Won;
+            self.state = GameState::LevelCleared;
+            self.pause_seconds = LEVEL_CLEARED_SECONDS;
             return Outcome::LevelCleared;
         }
         outcome
@@ -350,12 +496,12 @@ impl Game {
         // Outside the branch below, because a bounty is always posted *during*
         // an energizer and would otherwise never tick down.
         if let Some((pos, points, left)) = self.bounty {
-            let left = left - 1.0 / steps_per_second();
+            let left = left - self.seconds_per_tick();
             self.bounty = (left > 0.0).then_some((pos, points, left));
         }
 
         if self.frightened_seconds > 0.0 {
-            self.frightened_seconds = (self.frightened_seconds - 1.0 / steps_per_second()).max(0.0);
+            self.frightened_seconds = (self.frightened_seconds - self.seconds_per_tick()).max(0.0);
             if self.frightened_seconds == 0.0 {
                 self.unfrighten();
             }
@@ -370,7 +516,7 @@ impl Game {
         let Some(&(_, length)) = SCHEDULE.get(self.phase) else {
             return; // chasing forever; nothing left to advance
         };
-        self.phase_seconds += 1.0 / steps_per_second();
+        self.phase_seconds += self.seconds_per_tick();
         if self.phase_seconds >= length {
             self.phase += 1;
             self.phase_seconds = 0.0;
@@ -509,54 +655,50 @@ impl Game {
     /// every ghost right down, and Cruise Elroy speeds Blinky up. Expressed per
     /// player step, because one tick is one player step.
     fn ghost_speed(&self, ghost: &Ghost, elroy: bool) -> f64 {
+        let player = self.level.player_speed;
         // Eyes race home, and are not slowed by tunnels on the way.
         if ghost.state == GhostState::Returning {
-            return GHOST_RETURNING_SPEED / PLAYER_SPEED;
+            return GHOST_RETURNING_SPEED / player;
         }
 
         let base = if ghost.state == GhostState::Frightened {
-            GHOST_FRIGHTENED_SPEED
+            self.level.ghost_frightened_speed
         } else if elroy && ghost.name == GhostName::Blinky {
-            if self.pellets_left <= ELROY2_DOTS {
-                ELROY2_SPEED
+            let boost = if self.pellets_left <= self.level.elroy2_dots {
+                ELROY2_BOOST
             } else {
-                ELROY1_SPEED
-            }
+                ELROY1_BOOST
+            };
+            self.level.ghost_speed + boost
         } else {
-            GHOST_SPEED
+            self.level.ghost_speed
         };
         let ratio = if self.maze.is_tunnel(ghost.pos) {
-            GHOST_TUNNEL_SPEED.min(base)
+            self.level.ghost_tunnel_speed.min(base)
         } else {
             base
         };
-        ratio / PLAYER_SPEED
+        ratio / player
     }
 
-    /// Cost a life: reset the board positions, or end the game on the last one.
+    /// Cost a life and hold the board where it happened.
+    ///
+    /// The board is deliberately **not** reset here — [`Self::respawn`] does that
+    /// when the pause expires. Freezing on the tile the ghost caught you on is the
+    /// whole point of the beat: it is the only way to see what went wrong, and it
+    /// stops a death at level-5 speeds from reading as the game cheating.
     fn lose_life(&mut self) -> Outcome {
-        // A death ends the energizer, whatever was left of it.
+        // A death ends the energizer, whatever was left of it. The states have to
+        // be cleared here rather than left to the reset, or any ghost still blue
+        // would stay drawn blue for the whole pause with no clock running.
         self.frightened_seconds = 0.0;
+        self.unfrighten();
         self.ghosts_eaten = 0;
         self.bounty = None;
 
         self.lives = self.lives.saturating_sub(1);
-        if self.lives == 0 {
-            self.state = GameState::GameOver;
-            return Outcome::Caught;
-        }
-
-        self.player.pos = self.maze.player_start();
-        self.player.facing = Direction::Left;
-        self.player.queued = None;
-        for ghost in &mut self.ghosts {
-            ghost.reset();
-        }
-        self.phase = 0;
-        self.phase_seconds = 0.0;
-        self.seconds_since_dot = 0.0;
-        // The original switches to a global counter for the rest of the level.
-        self.global_counter = Some(0);
+        self.state = GameState::Dying;
+        self.pause_seconds = DYING_SECONDS;
         Outcome::Caught
     }
 }
@@ -571,15 +713,41 @@ impl Default for Game {
 mod tests {
     use super::*;
 
+    /// Sit out every interlude, landing on the next tick that actually plays.
+    /// Bounded, so a beat that never ends fails the test instead of hanging it.
+    fn settle(game: &mut Game) {
+        for _ in 0..10_000 {
+            if !game.state.is_interlude() {
+                return;
+            }
+            game.tick();
+        }
+        panic!("interlude never ended: {:?}", game.state);
+    }
+
+    /// A fresh standard game, already past its READY beat.
+    fn started() -> Game {
+        let mut game = Game::new();
+        settle(&mut game);
+        game
+    }
+
+    /// A game on `tilemap`, already past its READY beat.
+    fn playing(tilemap: &str) -> Game {
+        let mut game = Game::from_maze(Maze::parse(tilemap).expect("valid tilemap"));
+        settle(&mut game);
+        game
+    }
+
     /// A three-tile corridor: player, pellet, power pellet. No ghosts.
     fn tiny() -> Game {
-        Game::from_maze(Maze::parse("#####\n#P.o#\n#####\n").expect("valid tilemap"))
+        playing("#####\n#P.o#\n#####\n")
     }
 
     /// The standard maze with every ghost shut in the house, so a test can
     /// exercise the player without being eaten.
     fn caged() -> Game {
-        let mut game = Game::new();
+        let mut game = started();
         for ghost in &mut game.ghosts {
             ghost.in_house = true;
         }
@@ -595,7 +763,7 @@ mod tests {
         let game = Game::new();
         assert_eq!(game.score, 0);
         assert_eq!(game.lives, STARTING_LIVES);
-        assert_eq!(game.state, GameState::Playing);
+        assert_eq!(game.state, GameState::Ready);
         assert_eq!(game.player.pos, game.maze.player_start());
         assert_eq!(game.pellets_left(), game.maze.edible_remaining());
         assert!(game.pellets_left() > 200);
@@ -640,19 +808,20 @@ mod tests {
         assert_eq!(game.tick(), Outcome::AtePellet);
         assert_eq!(game.tick(), Outcome::LevelCleared);
 
-        assert_eq!(game.state, GameState::Won);
+        assert_eq!(game.state, GameState::LevelCleared);
         assert_eq!(game.score, PELLET_SCORE + POWER_PELLET_SCORE);
         assert_eq!(game.pellets_left(), 0);
     }
 
     #[test]
-    fn ticks_after_the_level_is_won_do_nothing() {
+    fn ticks_during_the_cleared_pause_do_not_move_the_player() {
         let mut game = tiny();
         game.queue_turn(Direction::Right);
         game.tick();
         game.tick();
         let frozen = game.player.pos;
 
+        assert_eq!(game.state, GameState::LevelCleared);
         assert_eq!(game.tick(), Outcome::Nothing);
         assert_eq!(game.player.pos, frozen);
         assert_eq!(game.score, PELLET_SCORE + POWER_PELLET_SCORE);
@@ -661,7 +830,7 @@ mod tests {
     #[test]
     fn the_player_keeps_travelling_without_new_input() {
         // A four-pellet corridor; one keypress should carry the player along it.
-        let mut game = Game::from_maze(Maze::parse("######\n#P...#\n######\n").expect("valid"));
+        let mut game = playing("######\n#P...#\n######\n");
         game.queue_turn(Direction::Right);
         for expected_x in 2..=4 {
             game.tick();
@@ -674,7 +843,7 @@ mod tests {
     fn a_turn_pressed_early_is_buffered_until_it_is_legal() {
         // Corridor right along row 1, with the only opening downwards at x=3.
         let tilemap = "#####\n#P..#\n###.#\n###.#\n#####\n";
-        let mut game = Game::from_maze(Maze::parse(tilemap).expect("valid"));
+        let mut game = playing(tilemap);
 
         game.queue_turn(Direction::Right);
         game.tick();
@@ -703,7 +872,7 @@ mod tests {
 
     #[test]
     fn reversing_is_immediate() {
-        let mut game = Game::from_maze(Maze::parse("#####\n#.P.#\n#####\n").expect("valid"));
+        let mut game = playing("#####\n#.P.#\n#####\n");
         game.queue_turn(Direction::Right);
         game.tick();
         assert_eq!(game.player.pos, Position::new(3, 1));
@@ -736,7 +905,7 @@ mod tests {
         game.restart();
         assert_eq!(game.score, 0);
         assert_eq!(game.lives, STARTING_LIVES);
-        assert_eq!(game.state, GameState::Playing);
+        assert_eq!(game.state, GameState::Ready);
         assert_eq!(game.player.pos, game.maze.player_start());
         assert_eq!(game.pellets_left(), game.maze.edible_remaining());
     }
@@ -745,7 +914,7 @@ mod tests {
 
     #[test]
     fn the_standard_maze_starts_with_four_ghosts_and_only_blinky_outside() {
-        let game = Game::new();
+        let game = started();
         assert_eq!(game.ghosts.len(), 4);
         for g in &game.ghosts {
             assert_eq!(g.pos, g.home);
@@ -761,13 +930,13 @@ mod tests {
     #[test]
     fn the_level_opens_in_scatter_not_chase() {
         // Several secondary sources have this backwards, so it is worth pinning.
-        assert_eq!(Game::new().mode(), Mode::Scatter);
+        assert_eq!(started().mode(), Mode::Scatter);
     }
 
     #[test]
     fn the_schedule_walks_scatter_then_chase_then_chases_forever() {
         let mut game = caged();
-        let rate = steps_per_second();
+        let rate = game.steps_per_second();
 
         for _ in 0..(7.0 * rate) as usize {
             game.advance_schedule();
@@ -784,9 +953,9 @@ mod tests {
 
     #[test]
     fn every_mode_change_reverses_the_ghosts() {
-        let mut game = Game::new();
+        let mut game = started();
         let before: Vec<Direction> = game.ghosts.iter().map(|g| g.facing).collect();
-        for _ in 0..(7.0 * steps_per_second()) as usize {
+        for _ in 0..(7.0 * game.steps_per_second()) as usize {
             game.advance_schedule();
         }
         let after: Vec<Direction> = game.ghosts.iter().map(|g| g.facing).collect();
@@ -797,7 +966,7 @@ mod tests {
 
     #[test]
     fn ghosts_leave_the_house_on_their_dot_counters() {
-        let mut game = Game::new();
+        let mut game = started();
 
         game.release_ghosts();
         assert!(!ghost(&game, GhostName::Blinky).in_house);
@@ -825,7 +994,7 @@ mod tests {
 
     #[test]
     fn a_player_who_stops_eating_still_gets_a_ghost_released() {
-        let mut game = Game::new();
+        let mut game = started();
         // Inky is waiting on 30 dots and nothing has been eaten.
         game.seconds_since_dot = RELEASE_FAILSAFE_SECONDS;
         game.release_ghosts();
@@ -836,20 +1005,9 @@ mod tests {
         assert_eq!(game.seconds_since_dot, 0.0, "and reset the timer");
     }
 
-    #[test]
-    fn walking_into_a_ghost_costs_a_life_and_resets_positions() {
-        let mut game = caged();
-        // Park Blinky on the tile the player is about to walk into.
-        let next = game.maze.step(game.player.pos, Direction::Left);
-        game.ghosts[0].in_house = false;
-        game.ghosts[0].pos = next;
-
-        assert_eq!(game.tick(), Outcome::Caught);
-        assert_eq!(game.lives, STARTING_LIVES - 1);
-        assert_eq!(game.state, GameState::Playing);
-        assert_eq!(game.player.pos, game.maze.player_start());
-        assert_eq!(game.ghosts[0].pos, game.ghosts[0].home);
-    }
+    // Being caught is covered by `being_caught_holds_the_board_where_it_happened`
+    // and `the_death_pause_ends_on_a_ready_beat_with_the_board_reset`, which split
+    // the old single assertion across the pause the death now takes.
 
     #[test]
     fn a_ghost_that_reaches_the_player_catches_them() {
@@ -880,18 +1038,8 @@ mod tests {
         assert_eq!(game.lives, STARTING_LIVES);
     }
 
-    #[test]
-    fn losing_the_last_life_ends_the_game() {
-        let mut game = caged();
-        game.lives = 1;
-        game.ghosts[0].in_house = false;
-        game.ghosts[0].pos = game.maze.step(game.player.pos, Direction::Left);
-
-        assert_eq!(game.tick(), Outcome::Caught);
-        assert_eq!(game.lives, 0);
-        assert_eq!(game.state, GameState::GameOver);
-        assert_eq!(game.tick(), Outcome::Nothing, "the game is over");
-    }
+    // The last life is covered by `the_last_life_ends_the_game_after_the_pause`,
+    // which also pins down that it gets its death beat first.
 
     #[test]
     fn a_death_switches_the_house_to_the_global_counter() {
@@ -899,6 +1047,7 @@ mod tests {
         game.ghosts[0].in_house = false;
         game.ghosts[0].pos = game.maze.step(game.player.pos, Direction::Left);
         assert_eq!(game.tick(), Outcome::Caught);
+        settle(&mut game); // the counter switches when the death pause expires
 
         assert_eq!(game.global_counter, Some(0));
         game.release_ghosts();
@@ -911,7 +1060,7 @@ mod tests {
     #[test]
     fn ghosts_actually_close_in_on_the_player() {
         // The whole point of the milestone: released and chasing, they converge.
-        let mut game = Game::new();
+        let mut game = started();
         game.phase = SCHEDULE.len(); // chase forever
         for g in &mut game.ghosts {
             g.in_house = false;
@@ -942,8 +1091,8 @@ mod tests {
 
     #[test]
     fn cruise_elroy_waits_for_the_house_to_empty_then_engages() {
-        let mut game = Game::new();
-        game.pellets_left = ELROY1_DOTS;
+        let mut game = started();
+        game.pellets_left = game.level().elroy1_dots;
         assert!(
             !game.elroy(),
             "suspended while any ghost is still in the house"
@@ -954,30 +1103,30 @@ mod tests {
         }
         assert!(game.elroy(), "engages once the house is empty");
 
-        game.pellets_left = ELROY1_DOTS + 1;
+        game.pellets_left = game.level().elroy1_dots + 1;
         assert!(!game.elroy(), "and only below the dot threshold");
     }
 
     #[test]
     fn elroy_blinky_outruns_a_normal_ghost_and_speeds_up_again() {
-        let mut game = Game::new();
+        let mut game = started();
         for g in &mut game.ghosts {
             g.in_house = false;
         }
         let blinky = game.ghosts[0];
         let pinky = game.ghosts[1];
 
-        game.pellets_left = ELROY1_DOTS + 1;
+        game.pellets_left = game.level().elroy1_dots + 1;
         let normal = game.ghost_speed(&blinky, game.elroy());
 
-        game.pellets_left = ELROY1_DOTS;
+        game.pellets_left = game.level().elroy1_dots;
         let elroy1 = game.ghost_speed(&blinky, game.elroy());
         assert!(
             elroy1 > normal,
             "Elroy 1 must be faster: {elroy1} vs {normal}"
         );
 
-        game.pellets_left = ELROY2_DOTS;
+        game.pellets_left = game.level().elroy2_dots;
         let elroy2 = game.ghost_speed(&blinky, game.elroy());
         assert!(elroy2 > elroy1, "Elroy 2 must be faster still");
 
@@ -990,7 +1139,7 @@ mod tests {
 
     #[test]
     fn ghosts_crawl_through_the_tunnel() {
-        let mut game = Game::new();
+        let mut game = started();
         let mut blinky = game.ghosts[0];
         blinky.in_house = false;
 
@@ -1007,7 +1156,7 @@ mod tests {
         for g in &mut game.ghosts {
             g.in_house = false;
         }
-        game.pellets_left = ELROY2_DOTS;
+        game.pellets_left = game.level().elroy2_dots;
         assert!(game.ghost_speed(&blinky, game.elroy()) < open);
     }
 
@@ -1046,7 +1195,7 @@ mod tests {
         // The tick that ate the pellet also spends one step of the timer.
         assert_eq!(
             game.frightened_seconds_left(),
-            FRIGHTENED_SECONDS - 1.0 / steps_per_second()
+            game.level().frightened_seconds - game.steps_per_second().recip()
         );
         for g in &game.ghosts {
             assert_eq!(g.state, GhostState::Frightened, "{:?}", g.name);
@@ -1066,7 +1215,7 @@ mod tests {
 
     #[test]
     fn frightening_the_gang_turns_them_round() {
-        let mut game = Game::new();
+        let mut game = started();
         for g in &mut game.ghosts {
             g.in_house = false;
         }
@@ -1089,7 +1238,7 @@ mod tests {
         game.frighten();
         assert!(game.frightened());
 
-        let ticks = (FRIGHTENED_SECONDS * steps_per_second()).ceil() as usize;
+        let ticks = (game.level().frightened_seconds * game.steps_per_second()).ceil() as usize;
         for _ in 0..ticks - 1 {
             game.tick();
         }
@@ -1113,7 +1262,7 @@ mod tests {
         // Sourced: frightened time does not count toward the scatter/chase clock.
         let mut game = caged();
         game.frighten();
-        let ticks = (5.0 * steps_per_second()) as usize;
+        let ticks = (5.0 * game.steps_per_second()) as usize;
         for _ in 0..ticks {
             game.tick();
         }
@@ -1240,7 +1389,7 @@ mod tests {
 
     #[test]
     fn a_frightened_ghost_crawls_and_eyes_race() {
-        let game = Game::new();
+        let game = started();
         let mut g = game.ghosts[0];
         g.in_house = false;
         g.pos = Position::new(13, 20); // ordinary corridor
@@ -1260,7 +1409,7 @@ mod tests {
 
     #[test]
     fn the_tunnel_slows_a_frightened_ghost_but_not_eyes() {
-        let game = Game::new();
+        let game = started();
         let mut g = game.ghosts[0];
         g.in_house = false;
 
@@ -1344,7 +1493,7 @@ mod tests {
         walk_into_ghost(&mut game, 0, GhostState::Frightened);
         assert!(game.bounty().is_some());
 
-        let ticks = (BOUNTY_SECONDS * steps_per_second()).ceil() as usize;
+        let ticks = (BOUNTY_SECONDS * game.steps_per_second()).ceil() as usize;
         for _ in 0..ticks {
             game.tick();
         }
@@ -1394,6 +1543,8 @@ mod tests {
 
         walk_into_ghost(&mut game, 1, GhostState::Hunting);
         assert_eq!(game.bounty(), None, "a death wipes it");
+        settle(&mut game);
+        game.player.pos = Position::new(6, 14);
 
         game.frighten();
         walk_into_ghost(&mut game, 2, GhostState::Frightened);
@@ -1407,7 +1558,7 @@ mod tests {
         // Contact has to be judged on the state the ghost had when it touched
         // the player, not on the state it ended the tick in. In the standard
         // maze the player cannot reach the house, so this needs its own tilemap.
-        let mut game = Game::from_maze(Maze::parse("#####\n#P1_#\n#####\n").expect("valid"));
+        let mut game = playing("#####\n#P1_#\n#####\n");
         game.player.pos = Position::new(2, 1); // the ghost's home tile
         // Facing a wall, so the player is still standing there when the eyes
         // arrive rather than having stepped clear of them.
@@ -1442,7 +1593,7 @@ mod tests {
         // Frightened wandering is the one movement rule that does not aim at a
         // tile, so it gets a soak test inside the real loop rather than only the
         // unit test on the rule itself.
-        let mut game = Game::new();
+        let mut game = started();
         for g in &mut game.ghosts {
             g.in_house = false;
         }
@@ -1495,7 +1646,7 @@ mod tests {
     fn no_ghost_can_be_stranded_as_eyes_forever() {
         // Eyes revive only by reaching the house, so a run of ordinary play must
         // never leave one wandering as eyes indefinitely.
-        let mut game = Game::new();
+        let mut game = started();
         for g in &mut game.ghosts {
             g.in_house = false;
             g.state = GhostState::Returning;
@@ -1550,7 +1701,7 @@ mod tests {
 
     #[test]
     fn a_restart_puts_the_ghosts_back_in_the_house() {
-        let mut game = Game::new();
+        let mut game = started();
         for g in &mut game.ghosts {
             g.in_house = false;
         }
@@ -1565,5 +1716,265 @@ mod tests {
         for g in &game.ghosts {
             assert_eq!(g.in_house, g.name != GhostName::Blinky);
         }
+    }
+
+    // --- v2: levels, the ramp, and the interlude beats ----------------------
+
+    /// Tick until `state` is left behind. Bounded, so a stuck state fails rather
+    /// than hangs.
+    fn tick_past(game: &mut Game, state: GameState) {
+        for _ in 0..10_000 {
+            if game.state != state {
+                return;
+            }
+            game.tick();
+        }
+        panic!("never left {state:?}");
+    }
+
+    /// Clear the tiny corridor and sit out the interlude, landing on the next
+    /// level's first playable tick.
+    fn clear_a_level(game: &mut Game) {
+        game.queue_turn(Direction::Right);
+        for _ in 0..10 {
+            if game.state == GameState::LevelCleared {
+                break;
+            }
+            game.tick();
+        }
+        assert_eq!(game.state, GameState::LevelCleared, "board should be clear");
+        settle(game);
+    }
+
+    #[test]
+    fn a_new_game_holds_on_a_ready_beat_before_anything_moves() {
+        let mut game = Game::new();
+        let start = game.player.pos;
+        game.queue_turn(Direction::Right);
+
+        assert_eq!(game.tick(), Outcome::Nothing);
+        assert_eq!(game.state, GameState::Ready);
+        assert_eq!(game.player.pos, start, "the beat freezes the player");
+        assert!(game.pause_seconds_left() > 0.0);
+    }
+
+    #[test]
+    fn the_ready_beat_ends_and_play_begins() {
+        let mut game = Game::new();
+        tick_past(&mut game, GameState::Ready);
+        assert_eq!(game.state, GameState::Playing);
+        assert_eq!(game.pause_seconds_left(), 0.0);
+    }
+
+    #[test]
+    fn a_new_game_starts_on_level_one() {
+        assert_eq!(Game::new().level().number, 1);
+    }
+
+    #[test]
+    fn clearing_the_board_advances_to_the_next_level() {
+        let mut game = tiny();
+        clear_a_level(&mut game);
+        assert_eq!(game.level().number, 2);
+        assert_eq!(game.state, GameState::Playing);
+    }
+
+    #[test]
+    fn the_next_level_restocks_the_board_it_started_on() {
+        let mut game = tiny();
+        let pellets = game.pellets_left();
+        clear_a_level(&mut game);
+
+        assert_eq!(game.pellets_left(), pellets, "board should be full again");
+        assert_eq!(game.player.pos, game.maze.player_start());
+        assert_eq!(game.maze.tile(Position::new(2, 1)), Tile::Pellet);
+    }
+
+    #[test]
+    fn score_and_lives_carry_into_the_next_level() {
+        let mut game = tiny();
+        game.lives = 2;
+        clear_a_level(&mut game);
+
+        assert_eq!(
+            game.score,
+            PELLET_SCORE + POWER_PELLET_SCORE,
+            "score carries"
+        );
+        assert_eq!(game.lives, 2, "lives carry");
+    }
+
+    #[test]
+    fn the_next_level_opens_on_its_own_ready_beat() {
+        let mut game = tiny();
+        game.queue_turn(Direction::Right);
+        game.tick();
+        game.tick();
+        assert_eq!(game.state, GameState::LevelCleared);
+
+        tick_past(&mut game, GameState::LevelCleared);
+        assert_eq!(
+            game.state,
+            GameState::Ready,
+            "the new level gets a beat too"
+        );
+    }
+
+    #[test]
+    fn a_fresh_level_goes_back_to_the_per_level_dot_counters() {
+        // A death switches the house to the global counter for the rest of that
+        // level; a new level is not that level any more.
+        let mut game = tiny();
+        game.global_counter = Some(5);
+        clear_a_level(&mut game);
+        assert_eq!(game.global_counter, None);
+    }
+
+    #[test]
+    fn being_caught_holds_the_board_where_it_happened() {
+        let mut game = caged();
+        let next = game.maze.step(game.player.pos, Direction::Left);
+        game.ghosts[0].in_house = false;
+        game.ghosts[0].pos = next;
+
+        assert_eq!(game.tick(), Outcome::Caught);
+        assert_eq!(game.state, GameState::Dying);
+        assert_eq!(game.lives, STARTING_LIVES - 1);
+        assert_eq!(game.player.pos, next, "held on the tile that got them");
+        assert!(game.pause_seconds_left() > 0.0);
+    }
+
+    #[test]
+    fn nothing_moves_during_the_death_pause() {
+        let mut game = caged();
+        game.ghosts[0].in_house = false;
+        game.ghosts[0].pos = game.maze.step(game.player.pos, Direction::Left);
+        assert_eq!(game.tick(), Outcome::Caught);
+
+        let player = game.player.pos;
+        let ghost_pos = game.ghosts[0].pos;
+        for _ in 0..3 {
+            assert_eq!(game.tick(), Outcome::Nothing);
+        }
+        assert_eq!(game.state, GameState::Dying, "still holding");
+        assert_eq!(game.player.pos, player);
+        assert_eq!(game.ghosts[0].pos, ghost_pos);
+    }
+
+    #[test]
+    fn the_death_pause_ends_on_a_ready_beat_with_the_board_reset() {
+        let mut game = caged();
+        game.ghosts[0].in_house = false;
+        game.ghosts[0].pos = game.maze.step(game.player.pos, Direction::Left);
+        assert_eq!(game.tick(), Outcome::Caught);
+
+        tick_past(&mut game, GameState::Dying);
+        assert_eq!(game.state, GameState::Ready);
+        assert_eq!(game.player.pos, game.maze.player_start());
+        assert_eq!(game.ghosts[0].pos, game.ghosts[0].home);
+        assert_eq!(
+            game.global_counter,
+            Some(0),
+            "the house switches to the global counter"
+        );
+    }
+
+    #[test]
+    fn the_last_life_ends_the_game_after_the_pause() {
+        let mut game = caged();
+        game.lives = 1;
+        game.ghosts[0].in_house = false;
+        game.ghosts[0].pos = game.maze.step(game.player.pos, Direction::Left);
+
+        assert_eq!(game.tick(), Outcome::Caught);
+        assert_eq!(game.lives, 0);
+        assert_eq!(
+            game.state,
+            GameState::Dying,
+            "the last death still gets its beat"
+        );
+
+        tick_past(&mut game, GameState::Dying);
+        assert_eq!(game.state, GameState::GameOver);
+        assert_eq!(game.tick(), Outcome::Nothing, "the game is over");
+    }
+
+    #[test]
+    fn the_player_speeds_up_with_the_level() {
+        let mut game = tiny();
+        let level_one = game.steps_per_second();
+        for _ in 0..4 {
+            clear_a_level(&mut game);
+        }
+
+        assert_eq!(game.level().number, 5);
+        assert!(
+            game.steps_per_second() > level_one,
+            "level 5 should out-pace level 1: {} vs {level_one}",
+            game.steps_per_second()
+        );
+    }
+
+    #[test]
+    fn cruise_elroy_outpaces_a_normal_ghost_at_every_level() {
+        // The regression this pins: Elroy used to be a fixed 0.85, which is
+        // slower than a level-5 ghost at its sourced 0.95.
+        for number in [1, 2, 5, 21] {
+            let mut game = started();
+            game.level = Level::new(number);
+            game.pellets_left = game.level.elroy1_dots;
+
+            let mut blinky = *ghost(&game, GhostName::Blinky);
+            blinky.in_house = false;
+            blinky.pos = Position::new(13, 20); // ordinary corridor
+            assert!(!game.maze.is_tunnel(blinky.pos), "not a tunnel tile");
+
+            let normal = game.ghost_speed(&blinky, false);
+            let elroy = game.ghost_speed(&blinky, true);
+            assert!(
+                elroy > normal,
+                "level {number}: {elroy} should beat {normal}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_energizer_past_level_twenty_never_turns_the_gang_blue() {
+        let mut game = started();
+        game.level = Level::new(21);
+        game.frighten();
+
+        assert!(!game.frightened(), "level 21 has no frightened time");
+        assert!(
+            game.ghosts.iter().all(|g| g.state == GhostState::Hunting),
+            "a zero clock must not strand the gang as permanently edible"
+        );
+    }
+
+    #[test]
+    fn an_energizer_past_level_twenty_still_clears_and_scores() {
+        // Power pellet in the middle, so eating it does not also clear the board.
+        let mut game = playing("#####\n#Po.#\n#####\n");
+        game.level = Level::new(21);
+        game.queue_turn(Direction::Right);
+
+        assert_eq!(game.tick(), Outcome::AtePowerPellet);
+        assert_eq!(game.score, POWER_PELLET_SCORE);
+        assert_eq!(game.maze.tile(Position::new(2, 1)), Tile::Empty);
+        assert!(!game.frightened());
+    }
+
+    #[test]
+    fn restart_goes_back_to_level_one_on_a_ready_beat() {
+        let mut game = tiny();
+        clear_a_level(&mut game);
+        assert_eq!(game.level().number, 2);
+
+        game.restart();
+        assert_eq!(game.level().number, 1);
+        assert_eq!(game.score, 0);
+        assert_eq!(game.lives, STARTING_LIVES);
+        assert_eq!(game.state, GameState::Ready);
+        assert_eq!(game.pellets_left(), game.maze.edible_remaining());
     }
 }
