@@ -28,6 +28,8 @@ const FRIGHTENED_COLOR: Color = Color::LightBlue;
 /// The about-to-expire blink.
 const FRIGHTENED_FLASH_COLOR: Color = Color::White;
 const EYES_COLOR: Color = Color::Gray;
+/// The score that flashes up on a ghost you just ate.
+const BOUNTY_COLOR: Color = Color::LightCyan;
 
 /// The arcade ghosts share one silhouette and are told apart purely by colour,
 /// so we do the same rather than labelling them.
@@ -71,8 +73,16 @@ pub fn draw(frame: &mut Frame, game: &Game) {
     let board = centered(board_area, needed.0, game.maze.height() as u16);
     frame.render_widget(Paragraph::new(board_lines(game)), board);
 
+    // Over the board, under the end overlay.
+    if let Some((pos, points)) = game.bounty() {
+        draw_bounty(frame, board, pos, points);
+    }
+
     if let Some(overlay) = end_overlay(game) {
-        let popup = centered(board_area, 34, 5);
+        // Sized from the panel's own text, so adding a line cannot silently
+        // push it out of view. +2 for the border rows.
+        let rows = end_overlay_lines(game).map_or(0, |lines| lines.len() as u16) + 2;
+        let popup = centered(board_area, 34, rows);
         frame.render_widget(Clear, popup);
         frame.render_widget(overlay, popup);
     }
@@ -90,16 +100,94 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-fn draw_too_small(frame: &mut Frame, area: Rect, needed: (u16, u16)) {
-    let text = vec![
+/// How far short of `needed` this area falls, in words — "6 rows short". Empty
+/// when the area is big enough.
+fn shortfall(area: Rect, needed: (u16, u16)) -> String {
+    let columns = needed.0.saturating_sub(area.width);
+    let rows = needed.1.saturating_sub(area.height);
+    let plural = |n: u16, unit: &str| {
+        if n == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{n} {unit}s")
+        }
+    };
+
+    match (columns, rows) {
+        (0, 0) => String::new(),
+        (0, r) => format!("{} short", plural(r, "row")),
+        (c, 0) => format!("{} short", plural(c, "column")),
+        (c, r) => format!("{} and {} short", plural(c, "column"), plural(r, "row")),
+    }
+}
+
+/// The whole too-small screen. Split out from [`draw_too_small`] so a test can
+/// check the lines fit the width without going through a terminal.
+///
+/// Every line is kept under 40 cells: advice that gets truncated is worse than
+/// no advice, and 40 columns is narrower than any terminal we still draw this
+/// screen in.
+fn too_small_lines(area: Rect, needed: (u16, u16)) -> Vec<Line<'static>> {
+    vec![
         Line::from("Terminal too small 🐝".bold()),
         Line::from(format!(
             "need {}x{}, have {}x{}",
             needed.0, needed.1, area.width, area.height
         )),
-        Line::from("resize, or press q to quit"),
-    ];
-    frame.render_widget(Paragraph::new(text).centered(), area);
+        Line::from(shortfall(area, needed).bold()),
+        Line::raw(""),
+        // The lever a new player does not think of. The maze is 31 tile rows
+        // tall, so on a default terminal the font size is the only way in.
+        Line::from("shrink the font, or maximise"),
+        Line::from("the window"),
+        Line::raw(""),
+        Line::styled("q to quit", Style::new().fg(Color::DarkGray)),
+    ]
+}
+
+/// Where a `label_width`-wide bounty goes for a ghost eaten on tile `pos`.
+/// `None` when the tile is off the board. Slid left at the right-hand edge so
+/// the number is never cut in half.
+fn bounty_rect(board: Rect, pos: Position, label_width: u16) -> Option<Rect> {
+    if pos.x < 0 || pos.y < 0 || pos.y >= i32::from(board.height) {
+        return None;
+    }
+    let width = label_width.min(board.width);
+    // Widened to i64 first: doubling a large x would overflow the u16 the rect
+    // needs, and this is a total function on an unbounded signed `Position`.
+    // Slide left rather than clip — half a number is worse than a shifted one.
+    let cells = i64::from(pos.x) * i64::from(CELLS_PER_TILE);
+    let x = cells.min(i64::from(board.width - width)) as u16;
+    Some(Rect {
+        x: board.x + x,
+        y: board.y + pos.y as u16,
+        width,
+        height: 1,
+    })
+}
+
+/// Paint the score for a just-eaten ghost over the board.
+fn draw_bounty(frame: &mut Frame, board: Rect, pos: Position, points: u32) {
+    let label = points.to_string();
+    let Some(rect) = bounty_rect(board, pos, label.len() as u16) else {
+        return;
+    };
+    // Cleared first, so the pellets underneath do not show through the digits.
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            label,
+            Style::new().fg(BOUNTY_COLOR).add_modifier(Modifier::BOLD),
+        )),
+        rect,
+    );
+}
+
+fn draw_too_small(frame: &mut Frame, area: Rect, needed: (u16, u16)) {
+    frame.render_widget(
+        Paragraph::new(too_small_lines(area, needed)).centered(),
+        area,
+    );
 }
 
 fn hud(game: &Game) -> Paragraph<'static> {
@@ -225,22 +313,42 @@ fn player_span(facing: Direction) -> Span<'static> {
     )
 }
 
-fn end_overlay(game: &Game) -> Option<Paragraph<'static>> {
-    let (headline, color) = match game.state {
+/// The lines of the end-of-game panel, so [`draw`] can size the popup from its
+/// own content rather than a hardcoded height.
+fn end_overlay_lines(game: &Game) -> Option<Vec<Line<'static>>> {
+    let mut lines = match game.state {
         GameState::Playing => return None,
-        GameState::Won => ("MAZE CLEARED 🐝", Color::Green),
-        GameState::GameOver => ("GAME OVER", Color::Red),
+        GameState::Won => vec![Line::from("MAZE CLEARED 🐝".bold()).centered()],
+        GameState::GameOver => {
+            vec![
+                Line::from("GAME OVER".bold()).centered(),
+                // How close you got is the part worth knowing; the score alone
+                // does not tell you whether you nearly cleared it.
+                Line::styled(
+                    format!("{} pellets left", game.pellets_left()),
+                    Style::new().fg(Color::DarkGray),
+                )
+                .centered(),
+            ]
+        }
     };
 
+    lines.insert(1, Line::from(format!("score {}", game.score)).centered());
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("r restart   ·   q quit", Style::new().fg(Color::DarkGray)).centered());
+    Some(lines)
+}
+
+fn end_overlay(game: &Game) -> Option<Paragraph<'static>> {
+    let color = match game.state {
+        GameState::Playing => return None,
+        GameState::Won => Color::Green,
+        GameState::GameOver => Color::Red,
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(color);
-    let text = vec![
-        Line::from(headline.bold()).centered(),
-        Line::from(format!("score {}", game.score)).centered(),
-        Line::styled("r restart   ·   q quit", Style::new().fg(Color::DarkGray)).centered(),
-    ];
-    Some(Paragraph::new(text).block(block))
+    Some(Paragraph::new(end_overlay_lines(game)?).block(block))
 }
 
 #[cfg(test)]
@@ -301,6 +409,67 @@ mod tests {
         assert!(rows.contains("Terminal too small"), "got:\n{rows}");
         assert!(rows.contains("need 56x33"), "got:\n{rows}");
         assert!(!rows.contains('█'), "no partial board should be drawn");
+    }
+
+    fn area(width: u16, height: u16) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn the_too_small_screen_names_exactly_what_is_missing() {
+        // A terminal that is only short vertically should not be told about
+        // columns, and vice versa — the whole point is a one-glance diagnosis.
+        assert_eq!(shortfall(area(105, 27), (56, 33)), "6 rows short");
+        assert_eq!(shortfall(area(40, 33), (56, 33)), "16 columns short");
+        assert_eq!(
+            shortfall(area(40, 10), (56, 33)),
+            "16 columns and 23 rows short"
+        );
+        assert_eq!(
+            shortfall(area(56, 33), (56, 33)),
+            "",
+            "an adequate terminal has no shortfall to report"
+        );
+    }
+
+    #[test]
+    fn one_missing_column_or_row_is_not_pluralised() {
+        assert_eq!(shortfall(area(55, 33), (56, 33)), "1 column short");
+        assert_eq!(shortfall(area(56, 32), (56, 33)), "1 row short");
+    }
+
+    #[test]
+    fn the_too_small_screen_says_how_to_fix_it() {
+        // This is the screen behnam actually hit at 105x27, and "resize" alone
+        // does not tell a new player that the font size is the lever.
+        let game = Game::new();
+        let rows = render(&game, 105, 27).join("\n");
+        assert!(rows.contains("6 rows short"), "got:\n{rows}");
+        assert!(
+            rows.contains("font") && rows.contains("maximise"),
+            "must name the remedy, got:\n{rows}"
+        );
+        assert!(rows.contains("q to quit"), "got:\n{rows}");
+        assert!(!rows.contains('█'), "no partial board should be drawn");
+    }
+
+    #[test]
+    fn the_remedy_line_fits_a_narrow_terminal() {
+        // Truncated advice is worse than none; it has to fit the width we still
+        // claim to render this screen at.
+        for line in too_small_lines(area(40, 10), (56, 33)) {
+            assert!(
+                line.width() <= 40,
+                "{:?} is {} cells wide",
+                line,
+                line.width()
+            );
+        }
     }
 
     #[test]
@@ -417,6 +586,103 @@ mod tests {
         assert_ne!(eyes.content, blue.content, "nor as an edible one");
     }
 
+    /// Eat the power pellet on row 23, then eat a ghost standing on the player's
+    /// own tile — the player is against the left wall, so it cannot step away.
+    fn after_eating_a_ghost() -> Game {
+        let mut game = Game::new();
+        game.player.pos = Position::new(2, 23);
+        game.player.facing = Direction::Left;
+        game.player.queued = None;
+        game.tick(); // onto the power pellet at (1,23); the gang turns blue
+
+        game.ghosts[0].in_house = false;
+        game.ghosts[0].state = GhostState::Frightened;
+        game.ghosts[0].pos = game.player.pos;
+        game.tick();
+        game
+    }
+
+    /// Screen row that maze row `y` lands on: one HUD row above a board that
+    /// fits exactly.
+    const fn board_row(y: i32) -> usize {
+        y as usize + 1
+    }
+
+    #[test]
+    fn the_bounty_is_painted_on_the_board_where_the_ghost_died() {
+        let game = after_eating_a_ghost();
+        assert_eq!(
+            game.bounty(),
+            Some((Position::new(1, 23), 200)),
+            "test setup should have eaten a ghost at (1,23)"
+        );
+
+        let (w, h) = (required_width(&game), required_height(&game));
+        let rows = render(&game, w, h);
+        let row = &rows[board_row(23)];
+        assert!(
+            row.contains("200"),
+            "the bounty belongs on the board, row was {row:?}"
+        );
+    }
+
+    #[test]
+    fn a_quiet_board_carries_no_stray_digits() {
+        // Guards the test above against passing on something incidental.
+        let game = Game::new();
+        let (w, h) = (required_width(&game), required_height(&game));
+        let rows = render(&game, w, h);
+        for y in 0..game.maze.height() {
+            let row = &rows[board_row(y)];
+            assert!(
+                !row.chars().any(char::is_numeric),
+                "row {y} has digits on it: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bounty_against_the_right_edge_is_shifted_in_rather_than_clipped() {
+        // A 28-tile board is 56 cells wide. "1600" is four of them, and the
+        // far-right tile starts at cell 54, so it has to slide left to fit.
+        let board = area(56, 31);
+        let far_right = bounty_rect(board, Position::new(27, 23), 4).expect("on screen");
+        assert_eq!(far_right.width, 4, "no digit may be dropped");
+        assert_eq!(
+            far_right.x + far_right.width,
+            56,
+            "it should sit flush to the edge, not past it"
+        );
+
+        // Anywhere with room, it starts exactly on its own tile.
+        let middle = bounty_rect(board, Position::new(10, 5), 3).expect("on screen");
+        assert_eq!((middle.x, middle.y, middle.width), (20, 5, 3));
+    }
+
+    #[test]
+    fn a_bounty_off_the_bottom_of_the_board_is_not_drawn() {
+        let board = area(56, 31);
+        assert_eq!(bounty_rect(board, Position::new(4, 31), 3), None);
+    }
+
+    #[test]
+    fn an_absurd_position_clamps_instead_of_overflowing() {
+        // `Position` is signed and unbounded; doubling a large x to get cells
+        // would overflow a u16. Nothing reachable feeds this in today, but the
+        // function should be total rather than a debug-build panic waiting for
+        // a future caller.
+        let board = area(56, 31);
+        let rect = bounty_rect(board, Position::new(40_000, 5), 4).expect("clamped on screen");
+        assert_eq!(rect.x + rect.width, 56);
+        assert_eq!(
+            bounty_rect(board, Position::new(i32::MAX, 5), 4)
+                .expect("still clamped")
+                .width,
+            4
+        );
+        assert_eq!(bounty_rect(board, Position::new(5, i32::MAX), 4), None);
+    }
+
     #[test]
     fn the_hud_shows_the_power_timer_only_while_it_is_running() {
         let mut game = Game::new();
@@ -507,5 +773,68 @@ mod tests {
         assert!(end_overlay(&game).is_some());
         game.state = GameState::GameOver;
         assert!(end_overlay(&game).is_some());
+    }
+
+    fn overlay_text(game: &Game) -> String {
+        end_overlay_lines(game)
+            .expect("the game has ended")
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn losing_tells_you_how_close_you_got() {
+        // "GAME OVER, score 70" leaves out the thing a player actually wants to
+        // know, which is how much of the board was left.
+        let mut game = Game::new();
+        game.state = GameState::GameOver;
+        let text = overlay_text(&game);
+
+        assert!(text.contains("GAME OVER"), "got:\n{text}");
+        assert!(
+            text.contains(&game.pellets_left().to_string()),
+            "must name the pellets left, got:\n{text}"
+        );
+        assert!(text.contains("r restart"), "got:\n{text}");
+    }
+
+    #[test]
+    fn clearing_the_board_is_not_told_what_it_left_behind() {
+        let mut game = Game::new();
+        game.state = GameState::Won;
+        let text = overlay_text(&game);
+
+        assert!(text.contains("MAZE CLEARED"), "got:\n{text}");
+        assert!(!text.contains("left"), "nothing was left; got:\n{text}");
+        assert!(text.contains("r restart"), "got:\n{text}");
+    }
+
+    #[test]
+    fn the_overlay_popup_is_tall_enough_for_its_own_text() {
+        // A hardcoded popup height silently swallows any line added later.
+        for state in [GameState::Won, GameState::GameOver] {
+            let mut game = Game::new();
+            game.state = state;
+            let lines = end_overlay_lines(&game).expect("ended");
+            let (w, h) = (required_width(&game), required_height(&game));
+            let rendered = render(&game, w, h).join("\n");
+            for line in &lines {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                if text.is_empty() {
+                    continue;
+                }
+                assert!(
+                    rendered.contains(text.trim()),
+                    "{state:?} overlay dropped {text:?}"
+                );
+            }
+        }
     }
 }

@@ -5,7 +5,13 @@ A Pac-Man-inspired maze game that runs in your terminal, written in Rust.
 ## Requirements
 
 - A Rust toolchain (built and tested on 1.88.0)
-- A terminal at least **56 columns × 33 rows**; the game asks to be resized rather than drawing a broken board
+- A terminal at least **56 columns × 33 rows**
+
+> **The height is the part that catches people.** The arcade maze is 31 tile rows
+> and the game draws one row per tile, so 33 rows is a hard floor — and it is
+> taller than the defaults on `cmd.exe` (25 rows) and Windows Terminal (~30). If
+> you get the "terminal too small" screen, **shrink the font a notch or maximise
+> the window**; the screen tells you exactly how many rows you are short.
 
 ## Run
 
@@ -26,8 +32,8 @@ fires as soon as it is legal, like the arcade original.
 
 ## Status
 
-Playable in both directions: you can move through the maze, eat pellets, score,
-clear the board, get eaten — and bite back.
+**V1 is complete.** Clone it, run it, learn the controls from the footer, clear
+the maze or lose all three lives, restart, quit.
 
 - [x] **1 — Runnable maze.** Terminal setup, tilemap rendering, clean exit.
 - [x] **2 — Player and pellets.** Buffered-turn movement, wall collision, tunnel
@@ -36,8 +42,9 @@ clear the board, get eaten — and bite back.
       scatter/chase schedule, ghost-house release, collision, lives, game over.
 - [x] **4 — Frightened mode.** Power pellets turn the ghosts blue and edible,
       with the doubling bounty and eyes hurrying home.
-- [ ] **5 — Polish.** Terminal cleanup checks and display refinements. V1 is a
-      single level, so there is no per-level difficulty ramp.
+- [x] **5 — Polish.** An actionable too-small screen, the ghost bounty painted
+      where you ate it, and an end panel that tells you how close you got. V1 is
+      a single level, so there is no per-level difficulty ramp.
 
 ### How the ghosts behave
 
@@ -91,6 +98,10 @@ Two numbers here are ours rather than sourced: the eyes' 150% return speed, and
 the two-second blink window. The Dossier gives the frightened duration, the
 speed ratio and the bounty; it does not put a figure on either of those.
 
+The bounty is painted on the tile where you ate the ghost, for one second. Without
+it the doubling combo is invisible — your score jumps from 250 to 650 and nothing
+tells you that was a 400.
+
 These rules come from Jamey Pittman's [Pac-Man Dossier][dossier], the standard
 reference for the original 1980 behaviour. Two deviations worth naming: the
 scatter corner tiles are derived from this maze's dimensions rather than copying
@@ -98,6 +109,15 @@ the arcade's 36-row coordinates, and the no-upward-turn zones — which appear
 only in a Dossier diagram — are maze metadata that v1 leaves empty.
 
 [dossier]: https://www.gamedeveloper.com/design/the-pac-man-dossier
+
+### Terminal cleanup
+
+Quitting with `q`, `Esc` or `Ctrl-C` leaves raw mode, exits the alternate screen
+and restores the cursor. A **panic** also restores the terminal first: `ratatui`
+installs a hook that calls `restore()` before the original hook runs
+(`ratatui-0.30.2/src/init.rs:566`), and `ratatui::run` restores on the way out of
+a normal return. So a crash mid-game gives you a usable shell rather than an
+invisible cursor in raw mode.
 
 ## Architecture
 
@@ -121,7 +141,7 @@ small and the per-ghost behaviour lives entirely in the target each one picks.
 ## Development
 
 ```bash
-cargo test                    # 107 unit tests, no terminal required
+cargo test                    # 125 unit tests, no terminal required
 cargo run --example frame     # print one rendered frame to stdout
 cargo clippy --all-targets
 ```

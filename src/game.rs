@@ -30,6 +30,9 @@ pub const FRIGHTENED_WARNING_SECONDS: f64 = 2.0;
 const FLASHES_PER_SECOND: f64 = 2.0;
 /// First ghost of an energizer. Each one after doubles: 200, 400, 800, 1600.
 pub const GHOST_BASE_SCORE: u32 = 200;
+/// How long the bounty for an eaten ghost stays on the board. The arcade freezes
+/// the game and shows it; we keep playing, so it is brief.
+pub const BOUNTY_SECONDS: f64 = 1.0;
 
 /// Cruise Elroy speeds. The research gives the dot thresholds but not the
 /// ratios, so these two are our own choice: a bit above normal, then a bit more.
@@ -122,6 +125,9 @@ pub struct Game {
     ghosts_eaten: u32,
     /// Drives frightened wandering. Seeded, so a replay is reproducible.
     rng: Rng,
+    /// The score for the ghost just eaten, shown on the tile it happened on:
+    /// `(where, how much, seconds left)`.
+    bounty: Option<(Position, u32, f64)>,
 }
 
 impl Game {
@@ -161,6 +167,7 @@ impl Game {
             frightened_seconds: 0.0,
             ghosts_eaten: 0,
             rng: Rng::new(RNG_SEED),
+            bounty: None,
         }
     }
 
@@ -193,6 +200,17 @@ impl Game {
         }
         // Two full blinks a second means four half-cycles; alternate on those.
         (left * FLASHES_PER_SECOND * 2.0) as u64 % 2 == 0
+    }
+
+    /// The bounty to paint on the board right now: where it happened and what it
+    /// was worth. `None` once it has faded.
+    pub fn bounty(&self) -> Option<(Position, u32)> {
+        self.bounty.map(|(pos, points, _)| (pos, points))
+    }
+
+    /// Seconds the current bounty has left on screen; zero when there is none.
+    pub fn bounty_seconds_left(&self) -> f64 {
+        self.bounty.map_or(0.0, |(_, _, left)| left)
     }
 
     /// Points the next ghost eaten in this energizer is worth: 200, 400, 800,
@@ -329,6 +347,13 @@ impl Game {
     /// the schedule is paused for the whole energizer, which is why a long
     /// frightened stretch does not eat into the next chase phase.
     fn advance_clocks(&mut self) {
+        // Outside the branch below, because a bounty is always posted *during*
+        // an energizer and would otherwise never tick down.
+        if let Some((pos, points, left)) = self.bounty {
+            let left = left - 1.0 / steps_per_second();
+            self.bounty = (left > 0.0).then_some((pos, points, left));
+        }
+
         if self.frightened_seconds > 0.0 {
             self.frightened_seconds = (self.frightened_seconds - 1.0 / steps_per_second()).max(0.0);
             if self.frightened_seconds == 0.0 {
@@ -454,9 +479,13 @@ impl Game {
         let mut ate = false;
         for &(index, state) in contacts {
             if state.is_edible() {
-                self.score += self.next_ghost_score();
+                let points = self.next_ghost_score();
+                self.score += points;
                 self.ghosts_eaten += 1;
                 self.ghosts[index].state = GhostState::Returning;
+                // Painted on the tile the contact happened on, so the doubling
+                // combo is visible rather than only implied by the score.
+                self.bounty = Some((self.player.pos, points, BOUNTY_SECONDS));
                 ate = true;
             }
         }
@@ -509,6 +538,7 @@ impl Game {
         // A death ends the energizer, whatever was left of it.
         self.frightened_seconds = 0.0;
         self.ghosts_eaten = 0;
+        self.bounty = None;
 
         self.lives = self.lives.saturating_sub(1);
         if self.lives == 0 {
@@ -1291,6 +1321,85 @@ mod tests {
         for g in &game.ghosts {
             assert_eq!(g.state, GhostState::Hunting, "{:?}", g.name);
         }
+    }
+
+    #[test]
+    fn eating_a_ghost_posts_its_bounty_where_it_happened() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+        assert_eq!(game.bounty(), None, "nothing to show yet");
+
+        walk_into_ghost(&mut game, 0, GhostState::Frightened);
+        assert_eq!(
+            game.bounty(),
+            Some((game.player.pos, GHOST_BASE_SCORE)),
+            "the 200 belongs on the tile the player is standing on"
+        );
+    }
+
+    #[test]
+    fn the_bounty_fades_on_its_own() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+        walk_into_ghost(&mut game, 0, GhostState::Frightened);
+        assert!(game.bounty().is_some());
+
+        let ticks = (BOUNTY_SECONDS * steps_per_second()).ceil() as usize;
+        for _ in 0..ticks {
+            game.tick();
+        }
+        assert_eq!(game.bounty(), None, "it should not linger");
+    }
+
+    #[test]
+    fn the_bounty_counts_down_even_though_the_energizer_clock_is_running() {
+        // The frightened branch of the clock returns early, so this is the one
+        // place a timer could quietly never advance.
+        let mut game = on_the_empty_row();
+        game.frighten();
+        walk_into_ghost(&mut game, 0, GhostState::Frightened);
+        game.ghosts[0].in_house = true;
+
+        let before = game.bounty_seconds_left();
+        game.tick();
+        assert!(game.frightened(), "still inside the energizer");
+        assert!(
+            game.bounty_seconds_left() < before,
+            "bounty timer stalled at {before} while frightened"
+        );
+    }
+
+    #[test]
+    fn a_second_ghost_replaces_the_first_bounty_with_the_doubled_one() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+
+        walk_into_ghost(&mut game, 0, GhostState::Frightened);
+        game.ghosts[0].in_house = true;
+        walk_into_ghost(&mut game, 1, GhostState::Frightened);
+
+        assert_eq!(
+            game.bounty().map(|(_, points)| points),
+            Some(400),
+            "the visible number has to track the combo"
+        );
+    }
+
+    #[test]
+    fn dying_and_restarting_both_clear_the_bounty() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+        walk_into_ghost(&mut game, 0, GhostState::Frightened);
+        assert!(game.bounty().is_some());
+
+        walk_into_ghost(&mut game, 1, GhostState::Hunting);
+        assert_eq!(game.bounty(), None, "a death wipes it");
+
+        game.frighten();
+        walk_into_ghost(&mut game, 2, GhostState::Frightened);
+        assert!(game.bounty().is_some());
+        game.restart();
+        assert_eq!(game.bounty(), None, "and so does a restart");
     }
 
     #[test]
