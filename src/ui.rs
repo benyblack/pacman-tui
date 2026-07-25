@@ -1,0 +1,329 @@
+//! Terminal rendering. This is the only module that knows about `ratatui`; it
+//! reads game state and never mutates it.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+
+use crate::game::{Game, GameState};
+use crate::maze::{Direction, Position, Tile};
+
+/// Terminal cells are roughly twice as tall as they are wide, so each maze tile
+/// is drawn two cells wide to keep it looking square.
+pub const CELLS_PER_TILE: u16 = 2;
+
+/// Rows of chrome above and below the board (HUD and controls).
+const CHROME_ROWS: u16 = 2;
+
+const WALL_COLOR: Color = Color::Blue;
+const DOOR_COLOR: Color = Color::Magenta;
+const PELLET_COLOR: Color = Color::White;
+const PLAYER_COLOR: Color = Color::Yellow;
+
+/// How wide the board needs to be, in terminal cells.
+pub fn required_width(game: &Game) -> u16 {
+    game.maze.width() as u16 * CELLS_PER_TILE
+}
+
+/// How tall the whole UI needs to be, in terminal rows.
+pub fn required_height(game: &Game) -> u16 {
+    game.maze.height() as u16 + CHROME_ROWS
+}
+
+pub fn draw(frame: &mut Frame, game: &Game) {
+    let area = frame.area();
+    let needed = (required_width(game), required_height(game));
+    if area.width < needed.0 || area.height < needed.1 {
+        draw_too_small(frame, area, needed);
+        return;
+    }
+
+    let [hud_area, board_area, footer_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    frame.render_widget(hud(game), hud_area);
+    frame.render_widget(footer(), footer_area);
+
+    let board = centered(board_area, needed.0, game.maze.height() as u16);
+    frame.render_widget(Paragraph::new(board_lines(game)), board);
+
+    if let Some(overlay) = end_overlay(game) {
+        let popup = centered(board_area, 34, 5);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(overlay, popup);
+    }
+}
+
+/// Shrink `area` to `width` x `height`, centred. Never grows past `area`.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn draw_too_small(frame: &mut Frame, area: Rect, needed: (u16, u16)) {
+    let text = vec![
+        Line::from("Terminal too small 🐝".bold()),
+        Line::from(format!(
+            "need {}x{}, have {}x{}",
+            needed.0, needed.1, area.width, area.height
+        )),
+        Line::from("resize, or press q to quit"),
+    ];
+    frame.render_widget(Paragraph::new(text).centered(), area);
+}
+
+fn hud(game: &Game) -> Paragraph<'static> {
+    let lives = if game.lives == 0 {
+        "-".to_string()
+    } else {
+        // One Pac-Man glyph per remaining life.
+        vec!["C"; game.lives as usize].join(" ")
+    };
+
+    Paragraph::new(Line::from(vec![
+        Span::styled("SCORE ", Style::new().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{:>6}", game.score),
+            Style::new().fg(Color::White).bold(),
+        ),
+        Span::raw("   "),
+        Span::styled("LIVES ", Style::new().fg(Color::DarkGray)),
+        Span::styled(lives, Style::new().fg(PLAYER_COLOR).bold()),
+        Span::raw("   "),
+        Span::styled("PELLETS ", Style::new().fg(Color::DarkGray)),
+        Span::styled(
+            game.pellets_left().to_string(),
+            Style::new().fg(Color::White),
+        ),
+    ]))
+    .centered()
+}
+
+fn footer() -> Paragraph<'static> {
+    Paragraph::new(Line::styled(
+        "arrows / WASD move   ·   r restart   ·   q quit",
+        Style::new().fg(Color::DarkGray),
+    ))
+    .centered()
+}
+
+/// The maze, one [`Line`] per tile row, with the player drawn on top.
+fn board_lines(game: &Game) -> Vec<Line<'static>> {
+    (0..game.maze.height())
+        .map(|y| {
+            let spans = (0..game.maze.width())
+                .map(|x| {
+                    let pos = Position::new(x, y);
+                    if pos == game.player.pos {
+                        player_span(game.player.facing)
+                    } else {
+                        tile_span(game.maze.tile(pos))
+                    }
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// Every glyph pair below is exactly [`CELLS_PER_TILE`] cells wide and uses
+/// narrow characters only, so the grid stays aligned in any terminal.
+fn tile_span(tile: Tile) -> Span<'static> {
+    match tile {
+        Tile::Wall => Span::styled("██", Style::new().fg(WALL_COLOR)),
+        Tile::Door => Span::styled("──", Style::new().fg(DOOR_COLOR)),
+        Tile::Empty => Span::raw("  "),
+        Tile::Pellet => Span::styled("· ", Style::new().fg(PELLET_COLOR)),
+        Tile::PowerPellet => Span::styled(
+            "O ",
+            Style::new().fg(PELLET_COLOR).add_modifier(Modifier::BOLD),
+        ),
+    }
+}
+
+fn player_span(facing: Direction) -> Span<'static> {
+    // Deliberately narrow characters: an ambiguous-width glyph here would
+    // render double-wide in some terminals and shear the whole grid.
+    let glyph = match facing {
+        Direction::Right => "C ",
+        Direction::Left => "Ɔ ",
+        Direction::Up => "U ",
+        Direction::Down => "n ",
+    };
+    Span::styled(
+        glyph,
+        Style::new().fg(PLAYER_COLOR).add_modifier(Modifier::BOLD),
+    )
+}
+
+fn end_overlay(game: &Game) -> Option<Paragraph<'static>> {
+    let (headline, color) = match game.state {
+        GameState::Playing => return None,
+        GameState::Won => ("MAZE CLEARED 🐝", Color::Green),
+        GameState::GameOver => ("GAME OVER", Color::Red),
+    };
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(color);
+    let text = vec![
+        Line::from(headline.bold()).centered(),
+        Line::from(format!("score {}", game.score)).centered(),
+        Line::styled("r restart   ·   q quit", Style::new().fg(Color::DarkGray)).centered(),
+    ];
+    Some(Paragraph::new(text).block(block))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use unicode_width::UnicodeWidthStr;
+
+    /// Render a full frame off-screen and read it back as plain text rows.
+    fn render(game: &Game, width: u16, height: u16) -> Vec<String> {
+        let mut terminal =
+            Terminal::new(TestBackend::new(width, height)).expect("test terminal starts");
+        terminal
+            .draw(|frame| draw(frame, game))
+            .expect("drawing succeeds");
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_full_frame_renders_the_hud_the_board_and_the_controls() {
+        let game = Game::new();
+        let (w, h) = (required_width(&game), required_height(&game));
+        let rows = render(&game, w, h);
+
+        assert_eq!(rows.len() as u16, h);
+        assert!(rows[0].contains("SCORE"), "HUD row was {:?}", rows[0]);
+        assert!(rows[0].contains("PELLETS"));
+        assert!(
+            rows[h as usize - 1].contains("q quit"),
+            "footer row was {:?}",
+            rows[h as usize - 1]
+        );
+
+        // Board rows sit between the HUD and the footer.
+        let top_wall = "█".repeat(w as usize);
+        assert_eq!(rows[1], top_wall, "maze should open with a solid wall row");
+        assert_eq!(rows[h as usize - 2], top_wall);
+
+        // The player is on screen exactly once.
+        let player = player_span(game.player.facing).content.to_string();
+        let glyph = player.trim_end();
+        let hits: usize = rows.iter().map(|row| row.matches(glyph).count()).sum();
+        assert_eq!(hits, 1, "expected one {glyph:?} on screen, found {hits}");
+    }
+
+    #[test]
+    fn a_cramped_terminal_asks_to_be_resized_instead_of_drawing_a_broken_board() {
+        let game = Game::new();
+        let rows = render(&game, 40, 10).join("\n");
+        assert!(rows.contains("Terminal too small"), "got:\n{rows}");
+        assert!(rows.contains("need 56x33"), "got:\n{rows}");
+        assert!(!rows.contains('█'), "no partial board should be drawn");
+    }
+
+    #[test]
+    fn the_win_overlay_is_drawn_on_top_of_the_board() {
+        let mut game = Game::new();
+        game.state = GameState::Won;
+        let (w, h) = (required_width(&game), required_height(&game));
+        let rows = render(&game, w, h).join("\n");
+        assert!(rows.contains("MAZE CLEARED"), "got:\n{rows}");
+        assert!(rows.contains("r restart"));
+    }
+
+    #[test]
+    fn every_glyph_is_exactly_one_tile_wide() {
+        let tiles = [
+            Tile::Wall,
+            Tile::Door,
+            Tile::Empty,
+            Tile::Pellet,
+            Tile::PowerPellet,
+        ];
+        for tile in tiles {
+            let span = tile_span(tile);
+            assert_eq!(
+                span.content.width(),
+                CELLS_PER_TILE as usize,
+                "{tile:?} renders {:?}, which is {} cells wide",
+                span.content,
+                span.content.width()
+            );
+        }
+        for facing in Direction::ALL {
+            let span = player_span(facing);
+            assert_eq!(
+                span.content.width(),
+                CELLS_PER_TILE as usize,
+                "player facing {facing:?} renders {:?}",
+                span.content
+            );
+        }
+    }
+
+    #[test]
+    fn the_board_is_one_line_per_row_and_full_width() {
+        let game = Game::new();
+        let lines = board_lines(&game);
+        assert_eq!(lines.len(), game.maze.height() as usize);
+        for line in &lines {
+            assert_eq!(line.width(), required_width(&game) as usize);
+        }
+    }
+
+    #[test]
+    fn the_player_is_drawn_over_the_maze() {
+        let game = Game::new();
+        let lines = board_lines(&game);
+        let row = &lines[game.player.pos.y as usize];
+        let span = &row.spans[game.player.pos.x as usize];
+        assert_eq!(span.content, player_span(game.player.facing).content);
+    }
+
+    #[test]
+    fn centering_never_overflows_a_small_area() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 4,
+        };
+        let inner = centered(area, 40, 40);
+        assert_eq!(inner, area);
+    }
+
+    #[test]
+    fn the_overlay_only_appears_once_the_game_ends() {
+        let mut game = Game::new();
+        assert!(end_overlay(&game).is_none());
+        game.state = GameState::Won;
+        assert!(end_overlay(&game).is_some());
+        game.state = GameState::GameOver;
+        assert!(end_overlay(&game).is_some());
+    }
+}

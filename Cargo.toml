@@ -1,0 +1,13 @@
+[package]
+name = "pacman-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.30.2"
+
+[dev-dependencies]
+# Only used to assert that every board glyph is exactly one cell wide, so an
+# ambiguous-width character can never shear the maze grid unnoticed.
+unicode-width = "0.2.2"
