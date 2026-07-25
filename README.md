@@ -36,7 +36,8 @@ clear the board, get eaten — and bite back.
       scatter/chase schedule, ghost-house release, collision, lives, game over.
 - [x] **4 — Frightened mode.** Power pellets turn the ghosts blue and edible,
       with the doubling bounty and eyes hurrying home.
-- [ ] **5 — Polish.** Level speed-up and display refinements.
+- [ ] **5 — Polish.** Terminal cleanup checks and display refinements. V1 is a
+      single level, so there is no per-level difficulty ramp.
 
 ### How the ghosts behave
 
