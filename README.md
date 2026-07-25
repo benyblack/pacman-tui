@@ -214,7 +214,7 @@ small and the per-ghost behaviour lives entirely in the target each one picks.
 ## Development
 
 ```bash
-cargo test                    # 163 unit tests, no terminal required
+cargo test                    # 165 unit tests, no terminal required
 cargo run --example frame     # print one rendered frame to stdout
 cargo clippy --all-targets
 ```

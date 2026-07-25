@@ -81,8 +81,13 @@ pub fn draw(frame: &mut Frame, game: &Game) {
     if let Some(panel) = overlay(game) {
         // Sized from the panel's own text, so adding a line cannot silently
         // push it out of view. +2 for the border rows.
+        //
+        // Centred in the whole frame rather than in `board_area`: `centered`
+        // clamps to the rectangle it is given, so a panel taller than the board
+        // was being clipped to the board's height and losing lines with no
+        // warning. On any board tall enough to play this lands in the same place.
         let rows = overlay_lines(game).map_or(0, |lines| lines.len() as u16) + 2;
-        let popup = centered(board_area, 34, rows);
+        let popup = centered(area, 34, rows);
         frame.render_widget(Clear, popup);
         frame.render_widget(panel, popup);
     }
@@ -348,7 +353,11 @@ fn overlay_lines(game: &Game) -> Option<Vec<Line<'static>>> {
             Line::styled(format!("LEVEL {level}"), Style::new().fg(Color::DarkGray)).centered(),
         ],
         GameState::LevelCleared => vec![
-            Line::from("MAZE CLEARED 🐝".bold()).centered(),
+            // No bee here, however tempting: 🐝 is double-width, this panel has a
+            // right-hand border, and centring counted it as one cell — so the
+            // border and the wall behind it were pushed a column right. The rule
+            // `player_span` follows for glyphs applies to bordered text too.
+            Line::from("MAZE CLEARED".bold()).centered(),
             Line::from(format!("score {}", game.score)).centered(),
             Line::raw(""),
             // What comes next, rather than a restart prompt: this panel clears
@@ -1045,5 +1054,67 @@ mod tests {
             used + 2 <= width,
             "leave two cells for a three-digit level: used {used} of {width} in {hud_row:?}"
         );
+    }
+
+    #[test]
+    fn every_panel_fits_at_the_minimum_playable_size() {
+        // The guarantee that matters: at exactly the size the game refuses to draw
+        // below, no panel loses a line. Rendering a cleared board on a three-row
+        // test maze showed the popup being clamped to the *board* rather than the
+        // frame — harmless there only because a three-row maze is unplayable, but
+        // it threw away rows the frame actually had, so the popup is now centred in
+        // the frame. Every panel gained lines this milestone, which is exactly when
+        // this is worth pinning.
+        for state in [
+            GameState::Ready,
+            GameState::LevelCleared,
+            GameState::GameOver,
+        ] {
+            let mut game = started();
+            game.state = state;
+            let lines = overlay_lines(&game).expect("every one of these has a panel");
+            let (w, h) = (required_width(&game), required_height(&game));
+            let rendered = render(&game, w, h).join(
+                "
+",
+            );
+            for line in &lines {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                assert!(
+                    rendered.contains(text.trim()),
+                    "{state:?} dropped {:?} from:
+{rendered}",
+                    text.trim()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_panel_shears_the_frame_it_is_drawn_over() {
+        // The bee is double-width, and a panel whose text miscounts cells pushes
+        // its own right-hand border sideways — which on a grid this dense reads as
+        // the whole board tearing. Every rendered row must stay exactly the frame
+        // width, for every panel.
+        for state in [
+            GameState::Ready,
+            GameState::LevelCleared,
+            GameState::GameOver,
+        ] {
+            let mut game = started();
+            game.state = state;
+            let (w, h) = (required_width(&game), required_height(&game));
+            for (y, row) in render(&game, w, h).iter().enumerate() {
+                assert_eq!(
+                    row.width(),
+                    w as usize,
+                    "{state:?} row {y} is {} cells, not {w}: {row:?}",
+                    row.width()
+                );
+            }
+        }
     }
 }
