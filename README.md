@@ -101,3 +101,11 @@ cargo test                    # 73 unit tests, no terminal required
 cargo run --example frame     # print one rendered frame to stdout
 cargo clippy --all-targets
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+Pac-Man is a trademark of Bandai Namco Entertainment. This is an independent
+reimplementation of the arcade mechanics with no original assets, code, art, or
+sound, and is not affiliated with or endorsed by the trademark holder.
