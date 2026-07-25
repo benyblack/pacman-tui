@@ -67,9 +67,13 @@ Details worth knowing:
   house.
 - **Tunnels are the escape hatch** — ghosts crawl through them at 40% speed.
 
-Rules and sourcing live in `../../RESEARCH/PACMAN_GHOST_AI.md`. Scatter corners
-and the no-upward-turn zones are maze metadata rather than constants; v1 ships
-with no restricted zones.
+These rules come from Jamey Pittman's [Pac-Man Dossier][dossier], the standard
+reference for the original 1980 behaviour. Two deviations worth naming: the
+scatter corner tiles are derived from this maze's dimensions rather than copying
+the arcade's 36-row coordinates, and the no-upward-turn zones — which appear
+only in a Dossier diagram — are maze metadata that v1 leaves empty.
+
+[dossier]: https://www.gamedeveloper.com/design/the-pac-man-dossier
 
 ## Architecture
 
@@ -87,9 +91,8 @@ The maze is stored one cell per tile. Terminal cells are roughly twice as tall
 as they are wide, so the renderer draws each tile two cells wide
 (`ui::CELLS_PER_TILE`) to keep tiles looking square.
 
-Ghost behaviour will follow the sourced arcade rules in
-`../../RESEARCH/PACMAN_GHOST_AI.md`; the scope for v1 is in
-`../../PLANS/PACMAN.md`.
+Ghost movement is one greedy rule shared by all four ghosts, so `ghost.rs` stays
+small and the per-ghost behaviour lives entirely in the target each one picks.
 
 ## Development
 
