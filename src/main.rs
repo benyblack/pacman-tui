@@ -6,22 +6,14 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 
-use pacman_tui::game::Game;
+use pacman_tui::game::{Game, steps_per_second};
 use pacman_tui::maze::Direction;
 use pacman_tui::ui;
 
-/// Base speed, in tiles per second at 100%.
-///
-/// The arcade speeds are ratios of an internal constant we could not verify, so
-/// this base is ours and only the ratios come from the research notes.
-const BASE_TILES_PER_SECOND: f64 = 10.0;
-
-/// Level-1 player speed as a fraction of the base.
-const PLAYER_SPEED: f64 = 0.80;
-
-/// How long the player spends on one tile.
+/// How long the player spends on one tile. The speeds themselves live in the
+/// game module, because the scatter/chase clock is measured in these steps too.
 fn player_step() -> Duration {
-    Duration::from_secs_f64(1.0 / (BASE_TILES_PER_SECOND * PLAYER_SPEED))
+    Duration::from_secs_f64(1.0 / steps_per_second())
 }
 
 fn main() -> io::Result<()> {

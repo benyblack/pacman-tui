@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use crate::game::{Game, GameState};
+use crate::ghost::GhostName;
 use crate::maze::{Direction, Position, Tile};
 
 /// Terminal cells are roughly twice as tall as they are wide, so each maze tile
@@ -21,6 +22,17 @@ const WALL_COLOR: Color = Color::Blue;
 const DOOR_COLOR: Color = Color::Magenta;
 const PELLET_COLOR: Color = Color::White;
 const PLAYER_COLOR: Color = Color::Yellow;
+
+/// The arcade ghosts share one silhouette and are told apart purely by colour,
+/// so we do the same rather than labelling them.
+fn ghost_color(name: GhostName) -> Color {
+    match name {
+        GhostName::Blinky => Color::Red,
+        GhostName::Pinky => Color::LightMagenta,
+        GhostName::Inky => Color::Cyan,
+        GhostName::Clyde => Color::LightYellow,
+    }
+}
 
 /// How wide the board needs to be, in terminal cells.
 pub fn required_width(game: &Game) -> u16 {
@@ -119,7 +131,8 @@ fn footer() -> Paragraph<'static> {
     .centered()
 }
 
-/// The maze, one [`Line`] per tile row, with the player drawn on top.
+/// The maze, one [`Line`] per tile row, with ghosts drawn over the tiles and the
+/// player drawn over everything.
 fn board_lines(game: &Game) -> Vec<Line<'static>> {
     (0..game.maze.height())
         .map(|y| {
@@ -128,6 +141,10 @@ fn board_lines(game: &Game) -> Vec<Line<'static>> {
                     let pos = Position::new(x, y);
                     if pos == game.player.pos {
                         player_span(game.player.facing)
+                    } else if let Some(g) = game.ghosts.iter().find(|g| g.pos == pos) {
+                        // Ghosts waiting in the house are drawn too — seeing them
+                        // bob in there is part of reading the game.
+                        ghost_span(g.name)
                     } else {
                         tile_span(game.maze.tile(pos))
                     }
@@ -151,6 +168,16 @@ fn tile_span(tile: Tile) -> Span<'static> {
             Style::new().fg(PELLET_COLOR).add_modifier(Modifier::BOLD),
         ),
     }
+}
+
+/// Deliberately narrow characters, for the same reason as the tiles below.
+fn ghost_span(name: GhostName) -> Span<'static> {
+    Span::styled(
+        "M ",
+        Style::new()
+            .fg(ghost_color(name))
+            .add_modifier(Modifier::BOLD),
+    )
 }
 
 fn player_span(facing: Direction) -> Span<'static> {
@@ -284,6 +311,47 @@ mod tests {
                 span.content
             );
         }
+        for name in GhostName::ALL {
+            let span = ghost_span(name);
+            assert_eq!(
+                span.content.width(),
+                CELLS_PER_TILE as usize,
+                "{name:?} renders {:?}",
+                span.content
+            );
+        }
+    }
+
+    #[test]
+    fn all_four_ghosts_are_drawn_in_distinct_colours() {
+        let game = Game::new();
+        let lines = board_lines(&game);
+        for ghost in &game.ghosts {
+            let span = &lines[ghost.pos.y as usize].spans[ghost.pos.x as usize];
+            assert_eq!(
+                span.content,
+                ghost_span(ghost.name).content,
+                "{:?} should be on the board at {:?}",
+                ghost.name,
+                ghost.pos
+            );
+        }
+
+        let colors: Vec<Color> = GhostName::ALL.iter().map(|&n| ghost_color(n)).collect();
+        for (i, a) in colors.iter().enumerate() {
+            for b in &colors[i + 1..] {
+                assert_ne!(a, b, "ghosts must be told apart by colour");
+            }
+        }
+    }
+
+    #[test]
+    fn the_player_is_drawn_over_a_ghost_on_the_same_tile() {
+        let mut game = Game::new();
+        game.ghosts[0].pos = game.player.pos;
+        let lines = board_lines(&game);
+        let span = &lines[game.player.pos.y as usize].spans[game.player.pos.x as usize];
+        assert_eq!(span.content, player_span(game.player.facing).content);
     }
 
     #[test]

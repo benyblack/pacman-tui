@@ -178,6 +178,8 @@ pub struct Maze {
     tiles: Vec<Tile>,
     player_start: Position,
     ghost_starts: Vec<Position>,
+    scatter_corners: [Position; 4],
+    no_upward_turn: Vec<Position>,
 }
 
 impl Maze {
@@ -234,12 +236,29 @@ impl Maze {
 
         ghosts.sort_by_key(|(index, _)| *index);
 
+        let (w, h) = (width as i32, rows.len() as i32);
         Ok(Self {
-            width: width as i32,
-            height: rows.len() as i32,
+            width: w,
+            height: h,
             tiles,
             player_start: player_start.ok_or(MazeError::NoPlayerStart)?,
             ghost_starts: ghosts.into_iter().map(|(_, pos)| pos).collect(),
+            // The arcade corners are outside the playfield, which is fine — a
+            // target tile is never required to be reachable. Derived from the
+            // grid rather than hardcoded, because the original's y values are
+            // for a 36-row maze and ours is shorter.
+            scatter_corners: [
+                Position::new(w - 3, 0),     // Blinky, top right
+                Position::new(2, 0),         // Pinky, top left
+                Position::new(w - 1, h - 1), // Inky, bottom right
+                Position::new(0, h - 1),     // Clyde, bottom left
+            ],
+            // Tiles where ghosts may not turn upward. The original has two such
+            // zones, but they only appear in a Dossier diagram and are specific
+            // to its grid, so v1 ships without them (see RESEARCH notes). Kept
+            // as data the movement rule already consults, so adding them later
+            // is a tilemap concern rather than a code change.
+            no_upward_turn: Vec::new(),
         })
     }
 
@@ -265,6 +284,16 @@ impl Maze {
         &self.ghost_starts
     }
 
+    /// The tile each ghost heads for while scattering, in `GhostName::ALL` order.
+    pub const fn scatter_corners(&self) -> &[Position; 4] {
+        &self.scatter_corners
+    }
+
+    /// Tiles a ghost may not leave in an upward direction.
+    pub fn no_upward_turn(&self) -> &[Position] {
+        &self.no_upward_turn
+    }
+
     /// The tile at `pos`. Anything off the grid reads as [`Tile::Wall`], so
     /// callers never need their own bounds checks.
     pub fn tile(&self, pos: Position) -> Tile {
@@ -287,6 +316,20 @@ impl Maze {
     pub fn step(&self, pos: Position, dir: Direction) -> Position {
         let (dx, dy) = dir.delta();
         Position::new((pos.x + dx).rem_euclid(self.width), pos.y + dy)
+    }
+
+    /// Whether `pos` is inside a wrap-around tunnel: on a row that reaches both
+    /// edges, walled above and below. Ghosts are slowed right down in here,
+    /// which is what makes tunnels the intended escape hatch.
+    pub fn is_tunnel(&self, pos: Position) -> bool {
+        if self.tile(pos) == Tile::Wall {
+            return false;
+        }
+        let row_wraps = self.tile(Position::new(0, pos.y)) != Tile::Wall
+            && self.tile(Position::new(self.width - 1, pos.y)) != Tile::Wall;
+        row_wraps
+            && self.tile(Position::new(pos.x, pos.y - 1)) == Tile::Wall
+            && self.tile(Position::new(pos.x, pos.y + 1)) == Tile::Wall
     }
 
     /// How many scoring tiles are left on the board.
@@ -418,6 +461,54 @@ mod tests {
             left_edge
         );
         assert!(maze.tile(left_edge).walkable_by_player());
+    }
+
+    #[test]
+    fn scatter_corners_sit_at_the_four_corners_of_this_grid() {
+        let maze = Maze::standard();
+        assert_eq!(
+            maze.scatter_corners(),
+            &[
+                Position::new(25, 0),  // Blinky
+                Position::new(2, 0),   // Pinky
+                Position::new(27, 30), // Inky
+                Position::new(0, 30),  // Clyde
+            ]
+        );
+        // Derived from the grid, so a differently-sized tilemap still gets sane
+        // corners rather than the arcade's 36-row coordinates.
+        let small = Maze::parse("#####\n#P..#\n#####\n").expect("valid");
+        assert_eq!(
+            small.scatter_corners(),
+            &[
+                Position::new(2, 0),
+                Position::new(2, 0),
+                Position::new(4, 2),
+                Position::new(0, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn v1_declares_no_no_upward_turn_zones() {
+        assert!(Maze::standard().no_upward_turn().is_empty());
+    }
+
+    #[test]
+    fn the_tunnel_is_the_walled_stretch_of_the_wrap_row() {
+        let maze = Maze::standard();
+        // Both mouths of row 14 are tunnel.
+        assert!(maze.is_tunnel(Position::new(0, 14)));
+        assert!(maze.is_tunnel(Position::new(27, 14)));
+        assert!(maze.is_tunnel(Position::new(5, 14)));
+
+        // Inside the ghost house on the same row is not walled above and below.
+        assert!(!maze.is_tunnel(Position::new(13, 14)));
+        // Ordinary corridors elsewhere are not tunnels.
+        assert!(!maze.is_tunnel(Position::new(13, 20)));
+        assert!(!maze.is_tunnel(Position::new(1, 1)));
+        // Walls are never tunnel.
+        assert!(!maze.is_tunnel(Position::new(0, 0)));
     }
 
     #[test]
