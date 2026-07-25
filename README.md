@@ -26,18 +26,17 @@ fires as soon as it is legal, like the arcade original.
 
 ## Status
 
-Playable and hostile: you can move through the maze, eat pellets, score, clear
-the board — and get eaten.
+Playable in both directions: you can move through the maze, eat pellets, score,
+clear the board, get eaten — and bite back.
 
 - [x] **1 — Runnable maze.** Terminal setup, tilemap rendering, clean exit.
 - [x] **2 — Player and pellets.** Buffered-turn movement, wall collision, tunnel
       wrap, pellet and power-pellet scoring, win state.
 - [x] **3 — Ghosts and lives.** Four ghosts with the arcade targeting rules,
       scatter/chase schedule, ghost-house release, collision, lives, game over.
-- [ ] **4 — Frightened mode.** Power pellets turn the tables.
+- [x] **4 — Frightened mode.** Power pellets turn the ghosts blue and edible,
+      with the doubling bounty and eyes hurrying home.
 - [ ] **5 — Polish.** Level speed-up and display refinements.
-
-Power pellets score but do not yet frighten the ghosts — that is milestone 4.
 
 ### How the ghosts behave
 
@@ -67,6 +66,30 @@ Details worth knowing:
   house.
 - **Tunnels are the escape hatch** — ghosts crawl through them at 40% speed.
 
+### Frightened mode
+
+Eating a power pellet flips every ghost that is not already eaten: they reverse
+on the spot, turn blue, slow to 50%, and become edible for six seconds. The HUD
+shows the countdown, and the last two seconds blink as a warning.
+
+- **Blue ghosts do not steer.** At each tile they draw a direction from a seeded
+  PRNG and fall back through up, left, down, right if the draw is a wall. The
+  arcade did the same, so a fixed seed is both authentic *and* what makes
+  frightened movement reproducible in a unit test.
+- **All four look identical while blue** — as in the arcade, you cannot tell
+  which one you are chasing.
+- **The bounty doubles:** 200, 400, 800, 1600 per energizer, resetting on the
+  next one. The whole gang in one pellet is 3000 points.
+- **An eaten ghost becomes eyes**, which are neither lethal nor edible, race home
+  at 150% (tunnels do not slow them), and rejoin the hunt on arrival. A fresh
+  power pellet does not turn eyes blue again.
+- **The scatter/chase clock is paused** for the whole energizer, so frightened
+  time never eats into the next chase phase.
+
+Two numbers here are ours rather than sourced: the eyes' 150% return speed, and
+the two-second blink window. The Dossier gives the frightened duration, the
+speed ratio and the bounty; it does not put a figure on either of those.
+
 These rules come from Jamey Pittman's [Pac-Man Dossier][dossier], the standard
 reference for the original 1980 behaviour. Two deviations worth naming: the
 scatter corner tiles are derived from this maze's dimensions rather than copying
@@ -82,8 +105,8 @@ The game rules are render-agnostic, so they are tested without a terminal:
 | Module | Responsibility |
 |--------|----------------|
 | `src/maze.rs` | tiles, positions, directions, ASCII tilemap parsing |
-| `src/ghost.rs` | ghost targeting and the shared movement rule |
-| `src/game.rs` | movement, eating, scoring, lives, win/loss state |
+| `src/ghost.rs` | ghost targeting, per-ghost state, the movement rules and the PRNG |
+| `src/game.rs` | movement, eating, scoring, lives, frightened clock, win/loss state |
 | `src/ui.rs` | the only module that touches `ratatui` |
 | `src/main.rs` | terminal setup, input, fixed-step clock |
 
@@ -97,7 +120,7 @@ small and the per-ghost behaviour lives entirely in the target each one picks.
 ## Development
 
 ```bash
-cargo test                    # 73 unit tests, no terminal required
+cargo test                    # 107 unit tests, no terminal required
 cargo run --example frame     # print one rendered frame to stdout
 cargo clippy --all-targets
 ```

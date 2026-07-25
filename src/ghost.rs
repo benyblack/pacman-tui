@@ -50,12 +50,79 @@ impl GhostName {
     }
 }
 
-/// Which tile the gang is currently heading for. Frightened mode arrives with
-/// power pellets in milestone 4.
+/// Which tile the gang is currently heading for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Scatter,
     Chase,
+}
+
+/// What a single ghost is doing, independently of the gang's [`Mode`].
+///
+/// One ghost can be eyes heading home while the other three are still blue, so
+/// this has to be per-ghost rather than a global flag.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GhostState {
+    /// Chasing or scattering, per the gang's mode. Lethal on contact.
+    Hunting,
+    /// Blue and edible.
+    Frightened,
+    /// Eaten: eyes on their way back to the house. Neither lethal nor edible.
+    Returning,
+}
+
+impl GhostState {
+    pub const fn is_edible(self) -> bool {
+        matches!(self, Self::Frightened)
+    }
+
+    pub const fn is_lethal(self) -> bool {
+        matches!(self, Self::Hunting)
+    }
+}
+
+/// How a ghost picks its next tile this step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Steering {
+    /// Head for a tile: chase, scatter, or eyes returning home.
+    Toward(Position),
+    /// Frightened. The arcade picks each direction from a pseudo-random number
+    /// generator rather than truly at random, so the authentic choice is also
+    /// the deterministic, testable one.
+    Wander,
+}
+
+/// A small xorshift generator, so frightened ghosts are pseudo-random in the
+/// same sense the arcade's were: unpredictable to a player, identical on every
+/// replay, and therefore testable.
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub const fn new(seed: u64) -> Self {
+        // Zero is a fixed point of xorshift, so refuse it.
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        // The state alone is a poor generator in its low bits; the multiply is
+        // xorshift*, which mixes them.
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A value in `0..n`. Panics on `n == 0`.
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,10 +130,12 @@ pub struct Ghost {
     pub name: GhostName,
     pub pos: Position,
     pub facing: Direction,
-    /// Where this ghost is returned to on a reset.
+    /// Where this ghost is returned to on a reset, and where eyes head for.
     pub home: Position,
     /// Waiting in the house. Held ghosts do not move and cannot be collided with.
     pub in_house: bool,
+    /// Frightened, eyes, or hunting.
+    pub state: GhostState,
     /// Fractional steps carried between ticks, because ghosts move at a
     /// different speed ratio than the player.
     progress: f64,
@@ -81,6 +150,7 @@ impl Ghost {
             home,
             // Blinky begins on the board; the rest wait to be released.
             in_house: name != GhostName::Blinky,
+            state: GhostState::Hunting,
             progress: 0.0,
         }
     }
@@ -90,6 +160,7 @@ impl Ghost {
         self.pos = self.home;
         self.facing = Direction::Left;
         self.in_house = self.name != GhostName::Blinky;
+        self.state = GhostState::Hunting;
         self.progress = 0.0;
     }
 
@@ -133,10 +204,16 @@ impl Ghost {
         }
     }
 
-    /// Accumulate `ratio` steps of movement and take whole steps toward
-    /// `target`. Returns every tile the ghost occupied, so a caller can catch a
+    /// Accumulate `ratio` steps of movement and take whole steps as `steering`
+    /// directs. Returns every tile the ghost occupied, so a caller can catch a
     /// collision that happened mid-move rather than only at the destination.
-    pub fn advance(&mut self, maze: &Maze, target: Position, ratio: f64) -> Vec<Position> {
+    pub fn advance(
+        &mut self,
+        maze: &Maze,
+        steering: Steering,
+        ratio: f64,
+        rng: &mut Rng,
+    ) -> Vec<Position> {
         let mut visited = Vec::new();
         if self.in_house {
             return visited;
@@ -144,10 +221,40 @@ impl Ghost {
         self.progress += ratio;
         while self.progress >= 1.0 {
             self.progress -= 1.0;
-            self.step(maze, target);
+            match steering {
+                Steering::Toward(target) => self.step(maze, target),
+                Steering::Wander => self.step_wander(maze, rng),
+            }
             visited.push(self.pos);
         }
         visited
+    }
+
+    /// One tile in a direction drawn from `rng`. If the draw is illegal, fall
+    /// back through up, left, down, right and take the first legal one.
+    ///
+    /// Frightened ghosts also ignore the no-upward-turn zones, which is why this
+    /// is a separate rule rather than [`Self::step`] with a random target.
+    fn step_wander(&mut self, maze: &Maze, rng: &mut Rng) {
+        let reverse = self.facing.opposite();
+        let legal = |dir: Direction| {
+            dir != reverse && maze.tile(maze.step(self.pos, dir)).walkable_by_ghost()
+        };
+
+        let drawn = Direction::ALL[rng.below(Direction::ALL.len() as u64) as usize];
+        let choice = if legal(drawn) {
+            Some(drawn)
+        } else {
+            // `Direction::ALL` is already up, left, down, right.
+            Direction::ALL.into_iter().find(|&dir| legal(dir))
+        };
+
+        // No legal move is a dead end; as in `step`, the ghost sits there rather
+        // than reversing.
+        if let Some(dir) = choice {
+            self.facing = dir;
+            self.pos = maze.step(self.pos, dir);
+        }
     }
 
     /// One tile toward `target`: look at each non-reverse direction, take
@@ -217,6 +324,24 @@ mod tests {
         let mut g = Ghost::new(name, pos);
         g.in_house = false;
         g
+    }
+
+    fn rng() -> Rng {
+        Rng::new(20_260_725)
+    }
+
+    /// Walk a frightened ghost around and collect where it went.
+    fn wander(steps: usize, seed: u64) -> (Ghost, Vec<Position>) {
+        let m = maze();
+        let mut g = ghost_at(GhostName::Blinky, Position::new(13, 23));
+        g.state = GhostState::Frightened;
+        let mut rng = Rng::new(seed);
+        let mut path = Vec::new();
+        for _ in 0..steps {
+            g.step_wander(&m, &mut rng);
+            path.push(g.pos);
+        }
+        (g, path)
     }
 
     #[test]
@@ -387,16 +512,21 @@ mod tests {
     #[test]
     fn held_ghosts_do_not_move_and_speed_ratios_accumulate() {
         let m = maze();
+        let mut rng = rng();
         let mut g = Ghost::new(GhostName::Inky, Position::new(13, 15));
         assert!(g.in_house);
-        assert!(g.advance(&m, Position::new(1, 1), 1.0).is_empty());
+        assert!(
+            g.advance(&m, Steering::Toward(Position::new(1, 1)), 1.0, &mut rng)
+                .is_empty()
+        );
         assert_eq!(g.pos, Position::new(13, 15));
 
         // Released, at half speed: every other tick produces one step.
         g.in_house = false;
         let mut g = ghost_at(GhostName::Blinky, Position::new(13, 11));
-        assert_eq!(g.advance(&m, Position::new(13, 8), 0.5).len(), 0);
-        assert_eq!(g.advance(&m, Position::new(13, 8), 0.5).len(), 1);
+        let up = Steering::Toward(Position::new(13, 8));
+        assert_eq!(g.advance(&m, up, 0.5, &mut rng).len(), 0);
+        assert_eq!(g.advance(&m, up, 0.5, &mut rng).len(), 1);
     }
 
     #[test]
@@ -406,17 +536,175 @@ mod tests {
         g.facing = Direction::Right;
         // Two whole steps in one tick: both tiles must be reported so a
         // collision in the middle cannot be missed.
-        let visited = g.advance(&m, Position::new(10, 20), 2.0);
+        let visited = g.advance(&m, Steering::Toward(Position::new(10, 20)), 2.0, &mut rng());
         assert_eq!(visited.len(), 2);
         assert_eq!(visited[1], g.pos);
         assert_ne!(visited[0], visited[1]);
+    }
+
+    // --- frightened mode ---------------------------------------------------
+
+    #[test]
+    fn the_same_seed_always_produces_the_same_sequence() {
+        let mut one = Rng::new(7);
+        let mut two = Rng::new(7);
+        let first: Vec<u64> = (0..32).map(|_| one.next_u64()).collect();
+        let second: Vec<u64> = (0..32).map(|_| two.next_u64()).collect();
+        assert_eq!(first, second, "a seeded run must be reproducible");
+        assert!(
+            first.iter().collect::<std::collections::HashSet<_>>().len() > 30,
+            "and must not be a short cycle: {first:?}"
+        );
+    }
+
+    #[test]
+    fn a_zero_seed_still_generates() {
+        // Zero is a fixed point of xorshift, so it must not be accepted as-is.
+        let mut rng = Rng::new(0);
+        let drawn: Vec<u64> = (0..8).map(|_| rng.next_u64()).collect();
+        assert!(drawn.iter().any(|&n| n != 0), "got {drawn:?}");
+    }
+
+    #[test]
+    fn below_stays_in_range() {
+        let mut rng = rng();
+        for _ in 0..500 {
+            assert!(rng.below(4) < 4);
+        }
+    }
+
+    #[test]
+    fn a_frightened_ghost_never_walks_into_a_wall() {
+        let m = maze();
+        let (_, path) = wander(400, 1);
+        for pos in path {
+            assert!(
+                m.tile(pos).walkable_by_ghost(),
+                "wandered into a wall at {pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frightened_ghost_still_never_reverses() {
+        let m = maze();
+        let mut g = ghost_at(GhostName::Blinky, Position::new(13, 23));
+        g.state = GhostState::Frightened;
+        g.facing = Direction::Right;
+        let mut rng = rng();
+        for _ in 0..400 {
+            let was = g.facing;
+            g.step_wander(&m, &mut rng);
+            assert_ne!(
+                g.facing,
+                was.opposite(),
+                "a frightened ghost may not turn back on itself"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frightened_ghost_wanders_rather_than_holding_one_heading() {
+        let (_, path) = wander(200, 3);
+        let visited: std::collections::HashSet<_> = path.iter().collect();
+        assert!(
+            visited.len() > 10,
+            "should roam the maze, only saw {} tiles",
+            visited.len()
+        );
+
+        // And it must actually change its mind, not run one long straight line.
+        let m = maze();
+        let mut g = ghost_at(GhostName::Blinky, Position::new(13, 23));
+        g.state = GhostState::Frightened;
+        let mut rng = Rng::new(3);
+        let mut headings = std::collections::HashSet::new();
+        for _ in 0..200 {
+            g.step_wander(&m, &mut rng);
+            headings.insert(g.facing);
+        }
+        assert!(headings.len() >= 3, "only turned {headings:?}");
+    }
+
+    #[test]
+    fn different_seeds_send_a_frightened_ghost_different_ways() {
+        let (_, one) = wander(60, 11);
+        let (_, two) = wander(60, 999);
+        assert_ne!(one, two, "the seed must matter");
+    }
+
+    #[test]
+    fn a_frightened_ghost_takes_the_fallback_order_in_a_corridor() {
+        // A dead-end stub off a corridor: from (2,1) heading right, the only
+        // legal move is right, whatever the draw says.
+        let m = Maze::parse("#####\n#_P_#\n#####\n").expect("valid");
+        let mut g = ghost_at(GhostName::Blinky, Position::new(2, 1));
+        g.state = GhostState::Frightened;
+        g.facing = Direction::Right;
+        let mut rng = rng();
+        g.step_wander(&m, &mut rng);
+        assert_eq!(g.pos, Position::new(3, 1));
+        assert_eq!(g.facing, Direction::Right);
+    }
+
+    #[test]
+    fn only_a_frightened_ghost_is_edible_and_only_a_hunting_one_is_lethal() {
+        assert!(GhostState::Frightened.is_edible());
+        assert!(!GhostState::Hunting.is_edible());
+        assert!(!GhostState::Returning.is_edible());
+
+        assert!(GhostState::Hunting.is_lethal());
+        assert!(!GhostState::Frightened.is_lethal());
+        assert!(
+            !GhostState::Returning.is_lethal(),
+            "eyes are harmless on the way home"
+        );
+    }
+
+    #[test]
+    fn resetting_clears_a_frightened_or_eaten_state() {
+        let mut g = ghost_at(GhostName::Pinky, Position::new(14, 14));
+        g.state = GhostState::Frightened;
+        g.reset();
+        assert_eq!(g.state, GhostState::Hunting);
+
+        g.state = GhostState::Returning;
+        g.reset();
+        assert_eq!(g.state, GhostState::Hunting);
+    }
+
+    #[test]
+    fn eyes_steer_for_the_house_and_get_there() {
+        // Greedy stepping with no pathfinding has to actually reach the door, or
+        // an eaten ghost would never come back.
+        let m = maze();
+        let mut rng = rng();
+        for start in [
+            Position::new(1, 1),
+            Position::new(26, 29),
+            Position::new(13, 8),
+            Position::new(6, 20),
+        ] {
+            let mut g = ghost_at(GhostName::Blinky, Position::new(13, 14));
+            g.pos = start;
+            g.state = GhostState::Returning;
+            let mut arrived = false;
+            for _ in 0..400 {
+                g.advance(&m, Steering::Toward(g.home), 1.0, &mut rng);
+                if g.pos == g.home {
+                    arrived = true;
+                    break;
+                }
+            }
+            assert!(arrived, "eyes never got home from {start:?}");
+        }
     }
 
     #[test]
     fn resetting_returns_a_ghost_home_and_back_into_the_house() {
         let m = maze();
         let mut g = ghost_at(GhostName::Clyde, Position::new(14, 15));
-        g.advance(&m, Position::new(1, 1), 1.0);
+        g.advance(&m, Steering::Toward(Position::new(1, 1)), 1.0, &mut rng());
         g.reset();
         assert_eq!(g.pos, Position::new(14, 15));
         assert!(g.in_house, "only Blinky starts outside");

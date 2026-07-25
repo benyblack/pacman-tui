@@ -1,7 +1,7 @@
 //! Game rules. Render-agnostic: this module has no terminal or `ratatui`
 //! dependency, so every rule below is exercised by plain unit tests.
 
-use crate::ghost::{Ghost, GhostName, Mode};
+use crate::ghost::{Ghost, GhostName, GhostState, Mode, Rng, Steering};
 use crate::maze::{Direction, Maze, Position, Tile};
 
 pub const PELLET_SCORE: u32 = 10;
@@ -17,6 +17,19 @@ pub const BASE_TILES_PER_SECOND: f64 = 10.0;
 pub const PLAYER_SPEED: f64 = 0.80;
 const GHOST_SPEED: f64 = 0.75;
 const GHOST_TUNNEL_SPEED: f64 = 0.40;
+const GHOST_FRIGHTENED_SPEED: f64 = 0.50;
+/// Eyes racing home. The Dossier gives no ratio for this one, so it is our
+/// choice: comfortably faster than a hunting ghost, as the arcade eyes look.
+const GHOST_RETURNING_SPEED: f64 = 1.50;
+
+/// How long a power pellet frightens the gang, on level 1 (Dossier Table A.1).
+pub const FRIGHTENED_SECONDS: f64 = 6.0;
+/// The tail of frightened mode during which the ghosts blink a warning.
+pub const FRIGHTENED_WARNING_SECONDS: f64 = 2.0;
+/// Blinks per second during that warning.
+const FLASHES_PER_SECOND: f64 = 2.0;
+/// First ghost of an energizer. Each one after doubles: 200, 400, 800, 1600.
+pub const GHOST_BASE_SCORE: u32 = 200;
 
 /// Cruise Elroy speeds. The research gives the dot thresholds but not the
 /// ratios, so these two are our own choice: a bit above normal, then a bit more.
@@ -24,6 +37,10 @@ const ELROY1_SPEED: f64 = 0.85;
 const ELROY2_SPEED: f64 = 0.95;
 const ELROY1_DOTS: u32 = 20;
 const ELROY2_DOTS: u32 = 10;
+
+/// Fixed seed for the frightened-wander PRNG. The arcade used a PRNG too, so a
+/// fixed seed is both authentic and what makes a session reproducible.
+const RNG_SEED: u64 = 0x5041_434D_414E;
 
 /// If the player eats nothing for this long, the longest-waiting ghost leaves
 /// anyway — otherwise standing still would stall the gang indefinitely.
@@ -62,6 +79,8 @@ pub enum Outcome {
     AtePellet,
     AtePowerPellet,
     LevelCleared,
+    /// The player ate a frightened ghost.
+    AteGhost,
     /// A ghost caught the player: costs a life, ends the game on the last one.
     Caught,
 }
@@ -97,6 +116,12 @@ pub struct Game {
     seconds_since_dot: f64,
     /// After a death the original switches to a global release counter.
     global_counter: Option<u32>,
+    /// Seconds of frightened mode left; zero means the ghosts are hunting.
+    frightened_seconds: f64,
+    /// Ghosts eaten since the current energizer, for the doubling combo.
+    ghosts_eaten: u32,
+    /// Drives frightened wandering. Seeded, so a replay is reproducible.
+    rng: Rng,
 }
 
 impl Game {
@@ -133,6 +158,9 @@ impl Game {
             dots_eaten: 0,
             seconds_since_dot: 0.0,
             global_counter: None,
+            frightened_seconds: 0.0,
+            ghosts_eaten: 0,
+            rng: Rng::new(RNG_SEED),
         }
     }
 
@@ -143,6 +171,59 @@ impl Game {
     /// The gang's current target mode.
     pub fn mode(&self) -> Mode {
         SCHEDULE.get(self.phase).map_or(Mode::Chase, |&(m, _)| m)
+    }
+
+    /// Whether a power pellet is currently in effect.
+    pub const fn frightened(&self) -> bool {
+        self.frightened_seconds > 0.0
+    }
+
+    /// Seconds of frightened mode left, for the HUD.
+    pub const fn frightened_seconds_left(&self) -> f64 {
+        self.frightened_seconds
+    }
+
+    /// Whether the ghosts should be drawn in their about-to-expire blink this
+    /// frame. Derived from the remaining time, so the renderer needs no clock of
+    /// its own and the blink is reproducible.
+    pub fn frightened_flashing(&self) -> bool {
+        let left = self.frightened_seconds;
+        if left <= 0.0 || left > FRIGHTENED_WARNING_SECONDS {
+            return false;
+        }
+        // Two full blinks a second means four half-cycles; alternate on those.
+        (left * FLASHES_PER_SECOND * 2.0) as u64 % 2 == 0
+    }
+
+    /// Points the next ghost eaten in this energizer is worth: 200, 400, 800,
+    /// 1600. Capped at the fourth, since only four ghosts can be eaten per
+    /// energizer and a wider tilemap should not overflow the shift.
+    pub fn next_ghost_score(&self) -> u32 {
+        GHOST_BASE_SCORE << self.ghosts_eaten.min(3)
+    }
+
+    /// Turn the gang blue: reverse them, start the clock, reset the combo.
+    /// Eyes already on their way home are not affected.
+    fn frighten(&mut self) {
+        self.frightened_seconds = FRIGHTENED_SECONDS;
+        self.ghosts_eaten = 0;
+        for ghost in &mut self.ghosts {
+            if ghost.state == GhostState::Returning {
+                continue;
+            }
+            ghost.state = GhostState::Frightened;
+            ghost.facing = ghost.facing.opposite();
+        }
+    }
+
+    /// Frightened time is up: everyone still blue goes back to work. Eyes stay
+    /// eyes until they reach the house.
+    fn unfrighten(&mut self) {
+        for ghost in &mut self.ghosts {
+            if ghost.state == GhostState::Frightened {
+                ghost.state = GhostState::Hunting;
+            }
+        }
     }
 
     /// Whether Blinky is in Cruise Elroy. Suspended while any ghost is still in
@@ -180,17 +261,17 @@ impl Game {
             return outcome;
         }
 
-        // A ghost already standing where the player just arrived catches them.
-        // Checking here as well as after the ghosts move is what stops a
-        // head-on swap from passing straight through.
-        if self.ghost_on(self.player.pos) {
-            return self.lose_life();
+        // Whatever is already standing where the player just arrived. Checking
+        // here as well as after the ghosts move is what stops a head-on swap
+        // from passing straight through.
+        if let Some(contact) = self.collide_here() {
+            return contact;
         }
 
-        self.advance_schedule();
+        self.advance_clocks();
         self.release_ghosts();
-        if self.move_ghosts() {
-            return self.lose_life();
+        if let Some(contact) = self.move_ghosts() {
+            return contact;
         }
 
         outcome
@@ -219,8 +300,7 @@ impl Game {
             }
             Tile::PowerPellet => {
                 self.score += POWER_PELLET_SCORE;
-                // Frightened mode lands in milestone 4; the pellet already
-                // scores and clears so the board can be emptied today.
+                self.frighten();
                 Outcome::AtePowerPellet
             }
             _ => {
@@ -241,6 +321,22 @@ impl Game {
             return Outcome::LevelCleared;
         }
         outcome
+    }
+
+    /// Run the clocks for one tick.
+    ///
+    /// Frightened time does **not** count toward the scatter/chase schedule —
+    /// the schedule is paused for the whole energizer, which is why a long
+    /// frightened stretch does not eat into the next chase phase.
+    fn advance_clocks(&mut self) {
+        if self.frightened_seconds > 0.0 {
+            self.frightened_seconds = (self.frightened_seconds - 1.0 / steps_per_second()).max(0.0);
+            if self.frightened_seconds == 0.0 {
+                self.unfrighten();
+            }
+            return;
+        }
+        self.advance_schedule();
     }
 
     /// Walk the scatter/chase clock. Every mode change forces all ghosts to
@@ -294,8 +390,8 @@ impl Game {
         }
     }
 
-    /// Move every ghost. Returns whether one of them caught the player.
-    fn move_ghosts(&mut self) -> bool {
+    /// Move every ghost. Returns the outcome of any contact with the player.
+    fn move_ghosts(&mut self) -> Option<Outcome> {
         let mode = self.mode();
         let elroy = self.elroy();
         let player = self.player.pos;
@@ -308,26 +404,90 @@ impl Game {
             .find(|g| g.name == GhostName::Blinky)
             .map_or(player, |g| g.pos);
 
-        let mut caught = false;
+        // Lifted out of the loop so the borrow checker will let `ghost_speed`
+        // read `self` while the generator is being drawn from.
+        let mut rng = self.rng.clone();
+        let mut touched = Vec::new();
         for index in 0..self.ghosts.len() {
             let ghost = self.ghosts[index];
-            let target = ghost.target(mode, &self.maze, player, facing, blinky, elroy);
+            let steering = match ghost.state {
+                // Blue ghosts do not steer at all; they pick and wander.
+                GhostState::Frightened => Steering::Wander,
+                GhostState::Returning => Steering::Toward(ghost.home),
+                GhostState::Hunting => {
+                    Steering::Toward(ghost.target(mode, &self.maze, player, facing, blinky, elroy))
+                }
+            };
             let ratio = self.ghost_speed(&ghost, elroy);
-            if self.ghosts[index]
-                .advance(&self.maze, target, ratio)
-                .contains(&player)
-            {
-                caught = true;
+            let hit = self.ghosts[index]
+                .advance(&self.maze, steering, ratio, &mut rng)
+                .contains(&player);
+
+            // Recorded with the state the ghost had *while* it touched the
+            // player. Eyes that cross the player and reach the house on the same
+            // tick were harmless in transit, and reviving below must not
+            // retroactively make that contact lethal.
+            if hit {
+                touched.push((index, self.ghosts[index].state));
+            }
+
+            // Eyes that reached the house are revived and rejoin the hunt.
+            let ghost = &mut self.ghosts[index];
+            if ghost.state == GhostState::Returning && ghost.pos == ghost.home {
+                ghost.state = GhostState::Hunting;
             }
         }
-        caught
+        self.rng = rng;
+
+        self.resolve_contact(&touched)
     }
 
-    /// Speed ratio for one ghost this tick: tunnels slow every ghost right down,
-    /// and Cruise Elroy speeds Blinky up. Expressed per player step, because one
-    /// tick is one player step.
+    /// What contact with each `(ghost index, state it was in on contact)` does.
+    ///
+    /// A lethal ghost wins over an edible one, so a ghost catching the player is
+    /// never turned into a bonus by a blue one standing on the same tile.
+    fn resolve_contact(&mut self, contacts: &[(usize, GhostState)]) -> Option<Outcome> {
+        if contacts.iter().any(|(_, state)| state.is_lethal()) {
+            return Some(self.lose_life());
+        }
+
+        let mut ate = false;
+        for &(index, state) in contacts {
+            if state.is_edible() {
+                self.score += self.next_ghost_score();
+                self.ghosts_eaten += 1;
+                self.ghosts[index].state = GhostState::Returning;
+                ate = true;
+            }
+        }
+        ate.then_some(Outcome::AteGhost)
+    }
+
+    /// Contact with whatever is standing on the player's own tile.
+    fn collide_here(&mut self) -> Option<Outcome> {
+        let pos = self.player.pos;
+        let here: Vec<(usize, GhostState)> = self
+            .ghosts
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.in_house && g.pos == pos)
+            .map(|(index, g)| (index, g.state))
+            .collect();
+        self.resolve_contact(&here)
+    }
+
+    /// Speed ratio for one ghost this tick: frightened ghosts crawl, tunnels slow
+    /// every ghost right down, and Cruise Elroy speeds Blinky up. Expressed per
+    /// player step, because one tick is one player step.
     fn ghost_speed(&self, ghost: &Ghost, elroy: bool) -> f64 {
-        let base = if elroy && ghost.name == GhostName::Blinky {
+        // Eyes race home, and are not slowed by tunnels on the way.
+        if ghost.state == GhostState::Returning {
+            return GHOST_RETURNING_SPEED / PLAYER_SPEED;
+        }
+
+        let base = if ghost.state == GhostState::Frightened {
+            GHOST_FRIGHTENED_SPEED
+        } else if elroy && ghost.name == GhostName::Blinky {
             if self.pellets_left <= ELROY2_DOTS {
                 ELROY2_SPEED
             } else {
@@ -344,12 +504,12 @@ impl Game {
         ratio / PLAYER_SPEED
     }
 
-    fn ghost_on(&self, pos: Position) -> bool {
-        self.ghosts.iter().any(|g| !g.in_house && g.pos == pos)
-    }
-
     /// Cost a life: reset the board positions, or end the game on the last one.
     fn lose_life(&mut self) -> Outcome {
+        // A death ends the energizer, whatever was left of it.
+        self.frightened_seconds = 0.0;
+        self.ghosts_eaten = 0;
+
         self.lives = self.lives.saturating_sub(1);
         if self.lives == 0 {
             self.state = GameState::GameOver;
@@ -819,6 +979,464 @@ mod tests {
         }
         game.pellets_left = ELROY2_DOTS;
         assert!(game.ghost_speed(&blinky, game.elroy()) < open);
+    }
+
+    // --- power pellets and frightened mode ---------------------------------
+
+    /// A caged game with the player parked on the empty tunnel row, so a test
+    /// can walk into a ghost without pellets muddying the score.
+    fn on_the_empty_row() -> Game {
+        let mut game = caged();
+        game.player.pos = Position::new(6, 14);
+        game.player.facing = Direction::Left;
+        game.player.queued = None;
+        game
+    }
+
+    /// Park the ghost at `index` frightened on the tile the player is about to
+    /// walk into, and take that step.
+    fn walk_into_ghost(game: &mut Game, index: usize, state: GhostState) -> Outcome {
+        game.ghosts[index].in_house = false;
+        game.ghosts[index].state = state;
+        game.ghosts[index].pos = game.maze.step(game.player.pos, Direction::Left);
+        game.queue_turn(Direction::Left);
+        game.tick()
+    }
+
+    #[test]
+    fn eating_a_power_pellet_frightens_the_whole_gang() {
+        let mut game = caged();
+        // Row 23 carries a power pellet at x=1; start one tile to its right.
+        game.player.pos = Position::new(2, 23);
+        game.player.facing = Direction::Left;
+        game.player.queued = None;
+
+        assert_eq!(game.tick(), Outcome::AtePowerPellet);
+        assert!(game.frightened());
+        // The tick that ate the pellet also spends one step of the timer.
+        assert_eq!(
+            game.frightened_seconds_left(),
+            FRIGHTENED_SECONDS - 1.0 / steps_per_second()
+        );
+        for g in &game.ghosts {
+            assert_eq!(g.state, GhostState::Frightened, "{:?}", g.name);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_pellet_frightens_nobody() {
+        let mut game = caged();
+        game.queue_turn(Direction::Left);
+        assert_eq!(game.tick(), Outcome::AtePellet);
+        assert!(!game.frightened());
+        for g in &game.ghosts {
+            assert_eq!(g.state, GhostState::Hunting);
+        }
+    }
+
+    #[test]
+    fn frightening_the_gang_turns_them_round() {
+        let mut game = Game::new();
+        for g in &mut game.ghosts {
+            g.in_house = false;
+        }
+        let before: Vec<Direction> = game.ghosts.iter().map(|g| g.facing).collect();
+
+        game.frighten();
+        for (g, b) in game.ghosts.iter().zip(&before) {
+            assert_eq!(
+                g.facing,
+                b.opposite(),
+                "{:?} must reverse when the pellet lands",
+                g.name
+            );
+        }
+    }
+
+    #[test]
+    fn frightened_mode_runs_out_after_the_level_one_duration() {
+        let mut game = caged();
+        game.frighten();
+        assert!(game.frightened());
+
+        let ticks = (FRIGHTENED_SECONDS * steps_per_second()).ceil() as usize;
+        for _ in 0..ticks - 1 {
+            game.tick();
+        }
+        assert!(game.frightened(), "should still be blue just before expiry");
+
+        game.tick();
+        assert!(!game.frightened());
+        assert_eq!(game.frightened_seconds_left(), 0.0);
+        for g in &game.ghosts {
+            assert_eq!(
+                g.state,
+                GhostState::Hunting,
+                "{:?} must go back to work",
+                g.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_scatter_chase_clock_pauses_while_the_ghosts_are_frightened() {
+        // Sourced: frightened time does not count toward the scatter/chase clock.
+        let mut game = caged();
+        game.frighten();
+        let ticks = (5.0 * steps_per_second()) as usize;
+        for _ in 0..ticks {
+            game.tick();
+        }
+        assert!(game.frightened(), "still inside the 6s window");
+        assert_eq!(
+            game.phase_seconds, 0.0,
+            "not one tick of frightened time may reach the schedule"
+        );
+
+        // A plain game of the same length does advance it.
+        let mut plain = caged();
+        for _ in 0..ticks {
+            plain.tick();
+        }
+        assert!(plain.phase_seconds > 4.0, "got {}", plain.phase_seconds);
+    }
+
+    #[test]
+    fn touching_a_frightened_ghost_eats_it_instead_of_costing_a_life() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+
+        assert_eq!(
+            walk_into_ghost(&mut game, 0, GhostState::Frightened),
+            Outcome::AteGhost
+        );
+        assert_eq!(game.lives, STARTING_LIVES);
+        assert_eq!(game.state, GameState::Playing);
+        assert_eq!(game.score, GHOST_BASE_SCORE);
+        assert_eq!(game.ghosts[0].state, GhostState::Returning);
+    }
+
+    #[test]
+    fn eating_the_gang_in_one_energizer_doubles_the_bounty_each_time() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+
+        let mut awarded = Vec::new();
+        for index in 0..4 {
+            let before = game.score;
+            assert_eq!(
+                walk_into_ghost(&mut game, index, GhostState::Frightened),
+                Outcome::AteGhost,
+                "ghost {index}"
+            );
+            awarded.push(game.score - before);
+            // Stow the eyes so they cannot wander back into the next step.
+            game.ghosts[index].in_house = true;
+        }
+
+        assert_eq!(awarded, vec![200, 400, 800, 1600]);
+        assert_eq!(game.score, 3000, "the whole gang in one energizer is 3000");
+    }
+
+    #[test]
+    fn a_fresh_power_pellet_starts_the_bounty_over_at_200() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+        assert_eq!(game.next_ghost_score(), 200);
+
+        walk_into_ghost(&mut game, 0, GhostState::Frightened);
+        game.ghosts[0].in_house = true;
+        assert_eq!(game.next_ghost_score(), 400);
+
+        game.frighten();
+        assert_eq!(
+            game.next_ghost_score(),
+            200,
+            "the combo resets on every energizer"
+        );
+    }
+
+    #[test]
+    fn eyes_on_their_way_home_can_neither_kill_nor_be_eaten() {
+        let mut game = on_the_empty_row();
+        let before = game.score;
+
+        let outcome = walk_into_ghost(&mut game, 0, GhostState::Returning);
+        assert_ne!(outcome, Outcome::Caught);
+        assert_ne!(outcome, Outcome::AteGhost);
+        assert_eq!(game.lives, STARTING_LIVES);
+        assert_eq!(game.score, before);
+        assert_eq!(game.ghosts[0].state, GhostState::Returning);
+    }
+
+    #[test]
+    fn a_power_pellet_does_not_re_frighten_eyes_already_heading_home() {
+        let mut game = caged();
+        game.ghosts[0].state = GhostState::Returning;
+        game.frighten();
+
+        assert_eq!(
+            game.ghosts[0].state,
+            GhostState::Returning,
+            "an eaten ghost stays eaten"
+        );
+        for g in &game.ghosts[1..] {
+            assert_eq!(g.state, GhostState::Frightened, "{:?}", g.name);
+        }
+    }
+
+    #[test]
+    fn eyes_that_reach_the_house_come_back_as_a_hunting_ghost() {
+        let mut game = caged();
+        // Pinky, eaten, one tile above the ghost-house door.
+        game.ghosts[1].in_house = false;
+        game.ghosts[1].state = GhostState::Returning;
+        game.ghosts[1].pos = Position::new(13, 11);
+
+        let mut revived = false;
+        for _ in 0..200 {
+            game.tick();
+            if game.ghosts[1].state == GhostState::Hunting {
+                revived = true;
+                break;
+            }
+        }
+        assert!(revived, "eyes never made it home: {:?}", game.ghosts[1].pos);
+        assert!(
+            !game.ghosts[1].in_house,
+            "a revived ghost rejoins the hunt rather than parking in the house"
+        );
+    }
+
+    #[test]
+    fn a_frightened_ghost_crawls_and_eyes_race() {
+        let game = Game::new();
+        let mut g = game.ghosts[0];
+        g.in_house = false;
+        g.pos = Position::new(13, 20); // ordinary corridor
+
+        let hunting = game.ghost_speed(&g, false);
+        g.state = GhostState::Frightened;
+        let frightened = game.ghost_speed(&g, false);
+        g.state = GhostState::Returning;
+        let eyes = game.ghost_speed(&g, false);
+
+        assert!(
+            frightened < hunting,
+            "frightened must be slower: {frightened} vs {hunting}"
+        );
+        assert!(eyes > hunting, "eyes must be faster: {eyes} vs {hunting}");
+    }
+
+    #[test]
+    fn the_tunnel_slows_a_frightened_ghost_but_not_eyes() {
+        let game = Game::new();
+        let mut g = game.ghosts[0];
+        g.in_house = false;
+
+        g.state = GhostState::Frightened;
+        g.pos = Position::new(13, 20);
+        let open = game.ghost_speed(&g, false);
+        g.pos = Position::new(0, 14);
+        assert!(game.ghost_speed(&g, false) < open, "the tunnel still bites");
+
+        g.state = GhostState::Returning;
+        g.pos = Position::new(13, 20);
+        let eyes_open = game.ghost_speed(&g, false);
+        g.pos = Position::new(0, 14);
+        assert_eq!(
+            game.ghost_speed(&g, false),
+            eyes_open,
+            "eyes are not slowed on their way home"
+        );
+    }
+
+    #[test]
+    fn a_hunting_ghost_still_kills_during_frightened_mode() {
+        // Frightened is per-ghost: a revived one is lethal even while the timer
+        // is still running for the others.
+        let mut game = on_the_empty_row();
+        game.frighten();
+
+        assert_eq!(
+            walk_into_ghost(&mut game, 0, GhostState::Hunting),
+            Outcome::Caught
+        );
+        assert_eq!(game.lives, STARTING_LIVES - 1);
+    }
+
+    #[test]
+    fn losing_a_life_clears_frightened_mode() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+        walk_into_ghost(&mut game, 0, GhostState::Hunting);
+
+        assert!(!game.frightened());
+        assert_eq!(game.next_ghost_score(), 200);
+        for g in &game.ghosts {
+            assert_eq!(g.state, GhostState::Hunting, "{:?}", g.name);
+        }
+    }
+
+    #[test]
+    fn restarting_clears_frightened_mode() {
+        let mut game = on_the_empty_row();
+        game.frighten();
+        walk_into_ghost(&mut game, 0, GhostState::Frightened);
+
+        game.restart();
+        assert!(!game.frightened());
+        assert_eq!(game.frightened_seconds_left(), 0.0);
+        assert_eq!(game.next_ghost_score(), 200);
+        for g in &game.ghosts {
+            assert_eq!(g.state, GhostState::Hunting, "{:?}", g.name);
+        }
+    }
+
+    #[test]
+    fn eyes_that_cross_the_player_on_the_tick_they_get_home_are_still_harmless() {
+        // Contact has to be judged on the state the ghost had when it touched
+        // the player, not on the state it ended the tick in. In the standard
+        // maze the player cannot reach the house, so this needs its own tilemap.
+        let mut game = Game::from_maze(Maze::parse("#####\n#P1_#\n#####\n").expect("valid"));
+        game.player.pos = Position::new(2, 1); // the ghost's home tile
+        // Facing a wall, so the player is still standing there when the eyes
+        // arrive rather than having stepped clear of them.
+        game.player.facing = Direction::Up;
+        game.player.queued = None;
+
+        game.ghosts[0].in_house = false;
+        game.ghosts[0].state = GhostState::Returning;
+        game.ghosts[0].pos = Position::new(3, 1);
+        game.ghosts[0].facing = Direction::Left;
+
+        let outcome = game.tick();
+        assert_eq!(
+            game.ghosts[0].pos, game.ghosts[0].home,
+            "the eyes should have arrived this tick"
+        );
+        assert_eq!(
+            game.ghosts[0].state,
+            GhostState::Hunting,
+            "and been revived"
+        );
+        assert_ne!(
+            outcome,
+            Outcome::Caught,
+            "but they were harmless in transit"
+        );
+        assert_eq!(game.lives, STARTING_LIVES);
+    }
+
+    #[test]
+    fn a_long_game_full_of_energizers_keeps_every_ghost_on_walkable_ground() {
+        // Frightened wandering is the one movement rule that does not aim at a
+        // tile, so it gets a soak test inside the real loop rather than only the
+        // unit test on the rule itself.
+        let mut game = Game::new();
+        for g in &mut game.ghosts {
+            g.in_house = false;
+        }
+
+        let mut turn = 0;
+        for step in 0..4_000 {
+            // Re-frighten regularly so all three states are live throughout.
+            if step % 300 == 0 {
+                game.frighten();
+            }
+            // Wander the player about so the ghosts get varied targets.
+            if step % 7 == 0 {
+                game.queue_turn(Direction::ALL[turn % 4]);
+                turn += 1;
+            }
+            game.tick();
+            if game.state != GameState::Playing {
+                game.restart();
+                for g in &mut game.ghosts {
+                    g.in_house = false;
+                }
+            }
+
+            assert!(
+                game.maze.tile(game.player.pos).walkable_by_player(),
+                "player stood on {:?} at step {step}",
+                game.maze.tile(game.player.pos)
+            );
+            for ghost in &game.ghosts {
+                assert!(
+                    game.maze.tile(ghost.pos).walkable_by_ghost(),
+                    "{:?} stood in a wall at {:?} on step {step}",
+                    ghost.name,
+                    ghost.pos
+                );
+                assert!(
+                    ghost.pos.x >= 0
+                        && ghost.pos.x < game.maze.width()
+                        && ghost.pos.y >= 0
+                        && ghost.pos.y < game.maze.height(),
+                    "{:?} left the grid at {:?}",
+                    ghost.name,
+                    ghost.pos
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_ghost_can_be_stranded_as_eyes_forever() {
+        // Eyes revive only by reaching the house, so a run of ordinary play must
+        // never leave one wandering as eyes indefinitely.
+        let mut game = Game::new();
+        for g in &mut game.ghosts {
+            g.in_house = false;
+            g.state = GhostState::Returning;
+            g.pos = Position::new(1, 1);
+        }
+
+        for _ in 0..500 {
+            game.tick();
+        }
+        for ghost in &game.ghosts {
+            assert_ne!(
+                ghost.state,
+                GhostState::Returning,
+                "{:?} never found its way home from the far corner",
+                ghost.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_expiry_warning_blinks_only_at_the_end() {
+        let mut game = caged();
+        assert!(
+            !game.frightened_flashing(),
+            "nothing to warn about when nobody is frightened"
+        );
+
+        game.frighten();
+        let mut seen = std::collections::HashSet::new();
+        while game.frightened() {
+            if game.frightened_seconds_left() <= FRIGHTENED_WARNING_SECONDS {
+                seen.insert(game.frightened_flashing());
+            } else {
+                assert!(
+                    !game.frightened_flashing(),
+                    "steady blue until the last {FRIGHTENED_WARNING_SECONDS}s, but blinked at {}",
+                    game.frightened_seconds_left()
+                );
+            }
+            game.tick();
+        }
+        assert_eq!(
+            seen.len(),
+            2,
+            "the warning has to actually blink on and off"
+        );
+        assert!(
+            !game.frightened_flashing(),
+            "and stop once the mode has ended"
+        );
     }
 
     #[test]

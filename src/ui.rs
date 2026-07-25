@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use crate::game::{Game, GameState};
-use crate::ghost::GhostName;
+use crate::ghost::{Ghost, GhostName, GhostState};
 use crate::maze::{Direction, Position, Tile};
 
 /// Terminal cells are roughly twice as tall as they are wide, so each maze tile
@@ -22,6 +22,12 @@ const WALL_COLOR: Color = Color::Blue;
 const DOOR_COLOR: Color = Color::Magenta;
 const PELLET_COLOR: Color = Color::White;
 const PLAYER_COLOR: Color = Color::Yellow;
+/// Edible. Deliberately not [`WALL_COLOR`], so a blue ghost never camouflages
+/// itself against the maze.
+const FRIGHTENED_COLOR: Color = Color::LightBlue;
+/// The about-to-expire blink.
+const FRIGHTENED_FLASH_COLOR: Color = Color::White;
+const EYES_COLOR: Color = Color::Gray;
 
 /// The arcade ghosts share one silhouette and are told apart purely by colour,
 /// so we do the same rather than labelling them.
@@ -104,7 +110,7 @@ fn hud(game: &Game) -> Paragraph<'static> {
         vec!["C"; game.lives as usize].join(" ")
     };
 
-    Paragraph::new(Line::from(vec![
+    let mut spans = vec![
         Span::styled("SCORE ", Style::new().fg(Color::DarkGray)),
         Span::styled(
             format!("{:>6}", game.score),
@@ -119,8 +125,24 @@ fn hud(game: &Game) -> Paragraph<'static> {
             game.pellets_left().to_string(),
             Style::new().fg(Color::White),
         ),
-    ]))
-    .centered()
+    ];
+
+    // Only while it is running, so the HUD does not carry dead weight.
+    if game.frightened() {
+        let color = if game.frightened_flashing() {
+            FRIGHTENED_FLASH_COLOR
+        } else {
+            FRIGHTENED_COLOR
+        };
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled("POWER ", Style::new().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("{:.1}s", game.frightened_seconds_left()),
+            Style::new().fg(color).bold(),
+        ));
+    }
+
+    Paragraph::new(Line::from(spans)).centered()
 }
 
 fn footer() -> Paragraph<'static> {
@@ -144,7 +166,7 @@ fn board_lines(game: &Game) -> Vec<Line<'static>> {
                     } else if let Some(g) = game.ghosts.iter().find(|g| g.pos == pos) {
                         // Ghosts waiting in the house are drawn too — seeing them
                         // bob in there is part of reading the game.
-                        ghost_span(g.name)
+                        ghost_span(g, game.frightened_flashing())
                     } else {
                         tile_span(game.maze.tile(pos))
                     }
@@ -171,13 +193,21 @@ fn tile_span(tile: Tile) -> Span<'static> {
 }
 
 /// Deliberately narrow characters, for the same reason as the tiles below.
-fn ghost_span(name: GhostName) -> Span<'static> {
-    Span::styled(
-        "M ",
-        Style::new()
-            .fg(ghost_color(name))
-            .add_modifier(Modifier::BOLD),
-    )
+///
+/// `flashing` is the game's expiry warning, so the blink is driven by the
+/// frightened clock rather than by a timer of the renderer's own.
+fn ghost_span(ghost: &Ghost, flashing: bool) -> Span<'static> {
+    let (glyph, color) = match ghost.state {
+        // Hunting: told apart by colour alone, as in the arcade.
+        GhostState::Hunting => ("M ", ghost_color(ghost.name)),
+        // Blue: all four look identical on purpose — you cannot tell which one
+        // you are chasing.
+        GhostState::Frightened if flashing => ("M ", FRIGHTENED_FLASH_COLOR),
+        GhostState::Frightened => ("M ", FRIGHTENED_COLOR),
+        // Eaten: just the eyes, hurrying home.
+        GhostState::Returning => ("\"\"", EYES_COLOR),
+    };
+    Span::styled(glyph, Style::new().fg(color).add_modifier(Modifier::BOLD))
 }
 
 fn player_span(facing: Direction) -> Span<'static> {
@@ -311,15 +341,99 @@ mod tests {
                 span.content
             );
         }
+        // Every ghost, in every state, including the expiry blink.
         for name in GhostName::ALL {
-            let span = ghost_span(name);
-            assert_eq!(
-                span.content.width(),
-                CELLS_PER_TILE as usize,
-                "{name:?} renders {:?}",
-                span.content
-            );
+            for state in [
+                GhostState::Hunting,
+                GhostState::Frightened,
+                GhostState::Returning,
+            ] {
+                for flashing in [false, true] {
+                    let mut ghost = Ghost::new(name, Position::new(1, 1));
+                    ghost.state = state;
+                    let span = ghost_span(&ghost, flashing);
+                    assert_eq!(
+                        span.content.width(),
+                        CELLS_PER_TILE as usize,
+                        "{name:?} {state:?} flashing={flashing} renders {:?}",
+                        span.content
+                    );
+                }
+            }
         }
+    }
+
+    fn ghost_in(name: GhostName, state: GhostState) -> Ghost {
+        let mut ghost = Ghost::new(name, Position::new(1, 1));
+        ghost.state = state;
+        ghost
+    }
+
+    #[test]
+    fn a_frightened_ghost_turns_blue_and_blinks_white_before_it_expires() {
+        let hunting = ghost_span(&ghost_in(GhostName::Blinky, GhostState::Hunting), false);
+        let blue = ghost_span(&ghost_in(GhostName::Blinky, GhostState::Frightened), false);
+        let blink = ghost_span(&ghost_in(GhostName::Blinky, GhostState::Frightened), true);
+
+        assert_ne!(
+            blue.style.fg, hunting.style.fg,
+            "an edible ghost must not look like a lethal one"
+        );
+        assert_ne!(
+            blue.style.fg,
+            Some(WALL_COLOR),
+            "and must not disappear into the walls"
+        );
+        assert_ne!(
+            blink.style.fg, blue.style.fg,
+            "the expiry warning has to be visible"
+        );
+    }
+
+    #[test]
+    fn all_four_ghosts_look_the_same_while_they_are_blue() {
+        // The arcade makes them indistinguishable on purpose — you cannot tell
+        // which one you are chasing.
+        let spans: Vec<_> = GhostName::ALL
+            .iter()
+            .map(|&name| ghost_span(&ghost_in(name, GhostState::Frightened), false))
+            .collect();
+        for span in &spans[1..] {
+            assert_eq!(span.style.fg, spans[0].style.fg);
+            assert_eq!(span.content, spans[0].content);
+        }
+    }
+
+    #[test]
+    fn an_eaten_ghost_is_drawn_as_eyes() {
+        let whole = ghost_span(&ghost_in(GhostName::Inky, GhostState::Hunting), false);
+        let blue = ghost_span(&ghost_in(GhostName::Inky, GhostState::Frightened), false);
+        let eyes = ghost_span(&ghost_in(GhostName::Inky, GhostState::Returning), false);
+
+        assert_ne!(
+            eyes.content, whole.content,
+            "eyes must not read as a whole ghost"
+        );
+        assert_ne!(eyes.content, blue.content, "nor as an edible one");
+    }
+
+    #[test]
+    fn the_hud_shows_the_power_timer_only_while_it_is_running() {
+        let mut game = Game::new();
+        let (w, h) = (required_width(&game), required_height(&game));
+        assert!(
+            !render(&game, w, h)[0].contains("POWER"),
+            "no timer before a power pellet is eaten"
+        );
+
+        // Row 23 carries a power pellet at x=1; step onto it.
+        game.player.pos = Position::new(2, 23);
+        game.player.facing = Direction::Left;
+        game.tick();
+        assert!(game.frightened(), "the pellet should have landed");
+
+        let row = render(&game, w, h)[0].clone();
+        assert!(row.contains("POWER"), "HUD row was {row:?}");
     }
 
     #[test]
@@ -330,7 +444,7 @@ mod tests {
             let span = &lines[ghost.pos.y as usize].spans[ghost.pos.x as usize];
             assert_eq!(
                 span.content,
-                ghost_span(ghost.name).content,
+                ghost_span(ghost, false).content,
                 "{:?} should be on the board at {:?}",
                 ghost.name,
                 ghost.pos
