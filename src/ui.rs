@@ -78,13 +78,13 @@ pub fn draw(frame: &mut Frame, game: &Game) {
         draw_bounty(frame, board, pos, points);
     }
 
-    if let Some(overlay) = end_overlay(game) {
+    if let Some(panel) = overlay(game) {
         // Sized from the panel's own text, so adding a line cannot silently
         // push it out of view. +2 for the border rows.
-        let rows = end_overlay_lines(game).map_or(0, |lines| lines.len() as u16) + 2;
+        let rows = overlay_lines(game).map_or(0, |lines| lines.len() as u16) + 2;
         let popup = centered(board_area, 34, rows);
         frame.render_widget(Clear, popup);
-        frame.render_widget(overlay, popup);
+        frame.render_widget(panel, popup);
     }
 }
 
@@ -190,12 +190,22 @@ fn draw_too_small(frame: &mut Frame, area: Rect, needed: (u16, u16)) {
     );
 }
 
+/// Gap between HUD fields.
+///
+/// Two cells rather than three, and `DOTS` rather than `PELLETS`, because adding
+/// `LEVEL` pushed the full HUD past the 56 cells the board itself needs — and at
+/// that width the tail is silently truncated, so the power timer was the field
+/// that disappeared. `the_hud_fits_the_narrowest_board_it_is_drawn_on` holds the
+/// line on this.
+const HUD_GAP: &str = "  ";
+
 fn hud(game: &Game) -> Paragraph<'static> {
     let lives = if game.lives == 0 {
         "-".to_string()
     } else {
-        // One Pac-Man glyph per remaining life.
-        vec!["C"; game.lives as usize].join(" ")
+        // One Pac-Man glyph per remaining life, packed rather than spaced: the
+        // two cells that separator cost are two the HUD needs at minimum width.
+        "C".repeat(game.lives as usize)
     };
 
     let mut spans = vec![
@@ -204,14 +214,22 @@ fn hud(game: &Game) -> Paragraph<'static> {
             format!("{:>6}", game.score),
             Style::new().fg(Color::White).bold(),
         ),
-        Span::raw("   "),
+        Span::raw(HUD_GAP),
         Span::styled("LIVES ", Style::new().fg(Color::DarkGray)),
         Span::styled(lives, Style::new().fg(PLAYER_COLOR).bold()),
-        Span::raw("   "),
-        Span::styled("PELLETS ", Style::new().fg(Color::DarkGray)),
+        Span::raw(HUD_GAP),
+        Span::styled("DOTS ", Style::new().fg(Color::DarkGray)),
         Span::styled(
             game.pellets_left().to_string(),
             Style::new().fg(Color::White),
+        ),
+        Span::raw(HUD_GAP),
+        // Always shown: how far you have got is the score's other half now that
+        // clearing the board no longer ends the game.
+        Span::styled("LEVEL ", Style::new().fg(Color::DarkGray)),
+        Span::styled(
+            game.level().number.to_string(),
+            Style::new().fg(Color::White).bold(),
         ),
     ];
 
@@ -222,10 +240,12 @@ fn hud(game: &Game) -> Paragraph<'static> {
         } else {
             FRIGHTENED_COLOR
         };
-        spans.push(Span::raw("   "));
+        spans.push(Span::raw(HUD_GAP));
         spans.push(Span::styled("POWER ", Style::new().fg(Color::DarkGray)));
+        // Whole seconds: the tenth of a second the decimal bought is noise at
+        // eight frames a second, and it costs two cells the HUD does not have.
         spans.push(Span::styled(
-            format!("{:.1}s", game.frightened_seconds_left()),
+            format!("{}s", game.frightened_seconds_left().ceil()),
             Style::new().fg(color).bold(),
         ));
     }
@@ -313,42 +333,72 @@ fn player_span(facing: Direction) -> Span<'static> {
     )
 }
 
-/// The lines of the end-of-game panel, so [`draw`] can size the popup from its
-/// own content rather than a hardcoded height.
-fn end_overlay_lines(game: &Game) -> Option<Vec<Line<'static>>> {
+/// The lines of whichever panel is over the board, so [`draw`] can size the
+/// popup from its own content rather than a hardcoded height.
+///
+/// `None` while the board should be read on its own — during play, and
+/// deliberately during the death pause too: a panel there would cover the tile
+/// the ghost caught you on, which is the only thing that beat exists to show.
+fn overlay_lines(game: &Game) -> Option<Vec<Line<'static>>> {
+    let level = game.level().number;
     let mut lines = match game.state {
-        GameState::Playing => return None,
-        GameState::Won => vec![Line::from("MAZE CLEARED 🐝".bold()).centered()],
-        GameState::GameOver => {
-            vec![
-                Line::from("GAME OVER".bold()).centered(),
-                // How close you got is the part worth knowing; the score alone
-                // does not tell you whether you nearly cleared it.
-                Line::styled(
-                    format!("{} pellets left", game.pellets_left()),
-                    Style::new().fg(Color::DarkGray),
-                )
-                .centered(),
-            ]
-        }
+        GameState::Playing | GameState::Dying => return None,
+        GameState::Ready => vec![
+            Line::from("READY!".bold()).centered(),
+            Line::styled(format!("LEVEL {level}"), Style::new().fg(Color::DarkGray)).centered(),
+        ],
+        GameState::LevelCleared => vec![
+            Line::from("MAZE CLEARED 🐝".bold()).centered(),
+            Line::from(format!("score {}", game.score)).centered(),
+            Line::raw(""),
+            // What comes next, rather than a restart prompt: this panel clears
+            // itself and the next level is already on its way.
+            Line::styled(
+                format!("LEVEL {} next", level + 1),
+                Style::new().fg(Color::DarkGray),
+            )
+            .centered(),
+        ],
+        GameState::GameOver => vec![
+            Line::from("GAME OVER".bold()).centered(),
+            Line::from(format!("score {}", game.score)).centered(),
+            // How close you got is the part worth knowing; the score alone
+            // does not tell you whether you nearly cleared it.
+            Line::styled(
+                format!("{} pellets left", game.pellets_left()),
+                Style::new().fg(Color::DarkGray),
+            )
+            .centered(),
+            Line::styled(
+                format!("reached level {level}"),
+                Style::new().fg(Color::DarkGray),
+            )
+            .centered(),
+        ],
     };
 
-    lines.insert(1, Line::from(format!("score {}", game.score)).centered());
-    lines.push(Line::raw(""));
-    lines.push(Line::styled("r restart   ·   q quit", Style::new().fg(Color::DarkGray)).centered());
+    // Only the game-over panel is waiting on the player. The interludes clear
+    // themselves, so offering keys there would be a lie.
+    if game.state == GameState::GameOver {
+        lines.push(Line::raw(""));
+        lines.push(
+            Line::styled("r restart   ·   q quit", Style::new().fg(Color::DarkGray)).centered(),
+        );
+    }
     Some(lines)
 }
 
-fn end_overlay(game: &Game) -> Option<Paragraph<'static>> {
+fn overlay(game: &Game) -> Option<Paragraph<'static>> {
     let color = match game.state {
-        GameState::Playing => return None,
-        GameState::Won => Color::Green,
+        GameState::Playing | GameState::Dying => return None,
+        GameState::Ready => PLAYER_COLOR,
+        GameState::LevelCleared => Color::Green,
         GameState::GameOver => Color::Red,
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(color);
-    Some(Paragraph::new(end_overlay_lines(game)?).block(block))
+    Some(Paragraph::new(overlay_lines(game)?).block(block))
 }
 
 #[cfg(test)]
@@ -357,6 +407,24 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use unicode_width::UnicodeWidthStr;
+
+    /// A fresh game already past its READY beat, so a test renders the live
+    /// board rather than the beat overlay sitting on top of it.
+    fn started() -> Game {
+        let mut game = Game::new();
+        for _ in 0..10_000 {
+            if !game.state.is_interlude() {
+                break;
+            }
+            game.tick();
+        }
+        assert_eq!(
+            game.state,
+            GameState::Playing,
+            "READY beat should have ended"
+        );
+        game
+    }
 
     /// Render a full frame off-screen and read it back as plain text rows.
     fn render(game: &Game, width: u16, height: u16) -> Vec<String> {
@@ -377,13 +445,13 @@ mod tests {
 
     #[test]
     fn a_full_frame_renders_the_hud_the_board_and_the_controls() {
-        let game = Game::new();
+        let game = started();
         let (w, h) = (required_width(&game), required_height(&game));
         let rows = render(&game, w, h);
 
         assert_eq!(rows.len() as u16, h);
         assert!(rows[0].contains("SCORE"), "HUD row was {:?}", rows[0]);
-        assert!(rows[0].contains("PELLETS"));
+        assert!(rows[0].contains("DOTS"));
         assert!(
             rows[h as usize - 1].contains("q quit"),
             "footer row was {:?}",
@@ -404,7 +472,7 @@ mod tests {
 
     #[test]
     fn a_cramped_terminal_asks_to_be_resized_instead_of_drawing_a_broken_board() {
-        let game = Game::new();
+        let game = started();
         let rows = render(&game, 40, 10).join("\n");
         assert!(rows.contains("Terminal too small"), "got:\n{rows}");
         assert!(rows.contains("need 56x33"), "got:\n{rows}");
@@ -447,7 +515,7 @@ mod tests {
     fn the_too_small_screen_says_how_to_fix_it() {
         // This is the screen behnam actually hit at 105x27, and "resize" alone
         // does not tell a new player that the font size is the lever.
-        let game = Game::new();
+        let game = started();
         let rows = render(&game, 105, 27).join("\n");
         assert!(rows.contains("6 rows short"), "got:\n{rows}");
         assert!(
@@ -474,8 +542,8 @@ mod tests {
 
     #[test]
     fn the_win_overlay_is_drawn_on_top_of_the_board() {
-        let mut game = Game::new();
-        game.state = GameState::Won;
+        let mut game = started();
+        game.state = GameState::LevelCleared;
         let (w, h) = (required_width(&game), required_height(&game));
         let rows = render(&game, w, h).join("\n");
         assert!(rows.contains("MAZE CLEARED"), "got:\n{rows}");
@@ -589,7 +657,7 @@ mod tests {
     /// Eat the power pellet on row 23, then eat a ghost standing on the player's
     /// own tile — the player is against the left wall, so it cannot step away.
     fn after_eating_a_ghost() -> Game {
-        let mut game = Game::new();
+        let mut game = started();
         game.player.pos = Position::new(2, 23);
         game.player.facing = Direction::Left;
         game.player.queued = None;
@@ -629,7 +697,7 @@ mod tests {
     #[test]
     fn a_quiet_board_carries_no_stray_digits() {
         // Guards the test above against passing on something incidental.
-        let game = Game::new();
+        let game = started();
         let (w, h) = (required_width(&game), required_height(&game));
         let rows = render(&game, w, h);
         for y in 0..game.maze.height() {
@@ -685,7 +753,7 @@ mod tests {
 
     #[test]
     fn the_hud_shows_the_power_timer_only_while_it_is_running() {
-        let mut game = Game::new();
+        let mut game = started();
         let (w, h) = (required_width(&game), required_height(&game));
         assert!(
             !render(&game, w, h)[0].contains("POWER"),
@@ -704,7 +772,7 @@ mod tests {
 
     #[test]
     fn all_four_ghosts_are_drawn_in_distinct_colours() {
-        let game = Game::new();
+        let game = started();
         let lines = board_lines(&game);
         for ghost in &game.ghosts {
             let span = &lines[ghost.pos.y as usize].spans[ghost.pos.x as usize];
@@ -727,7 +795,7 @@ mod tests {
 
     #[test]
     fn the_player_is_drawn_over_a_ghost_on_the_same_tile() {
-        let mut game = Game::new();
+        let mut game = started();
         game.ghosts[0].pos = game.player.pos;
         let lines = board_lines(&game);
         let span = &lines[game.player.pos.y as usize].spans[game.player.pos.x as usize];
@@ -736,7 +804,7 @@ mod tests {
 
     #[test]
     fn the_board_is_one_line_per_row_and_full_width() {
-        let game = Game::new();
+        let game = started();
         let lines = board_lines(&game);
         assert_eq!(lines.len(), game.maze.height() as usize);
         for line in &lines {
@@ -746,7 +814,7 @@ mod tests {
 
     #[test]
     fn the_player_is_drawn_over_the_maze() {
-        let game = Game::new();
+        let game = started();
         let lines = board_lines(&game);
         let row = &lines[game.player.pos.y as usize];
         let span = &row.spans[game.player.pos.x as usize];
@@ -767,16 +835,16 @@ mod tests {
 
     #[test]
     fn the_overlay_only_appears_once_the_game_ends() {
-        let mut game = Game::new();
-        assert!(end_overlay(&game).is_none());
-        game.state = GameState::Won;
-        assert!(end_overlay(&game).is_some());
+        let mut game = started();
+        assert!(overlay(&game).is_none());
+        game.state = GameState::LevelCleared;
+        assert!(overlay(&game).is_some());
         game.state = GameState::GameOver;
-        assert!(end_overlay(&game).is_some());
+        assert!(overlay(&game).is_some());
     }
 
     fn overlay_text(game: &Game) -> String {
-        end_overlay_lines(game)
+        overlay_lines(game)
             .expect("the game has ended")
             .iter()
             .map(|line| {
@@ -793,7 +861,7 @@ mod tests {
     fn losing_tells_you_how_close_you_got() {
         // "GAME OVER, score 70" leaves out the thing a player actually wants to
         // know, which is how much of the board was left.
-        let mut game = Game::new();
+        let mut game = started();
         game.state = GameState::GameOver;
         let text = overlay_text(&game);
 
@@ -807,22 +875,24 @@ mod tests {
 
     #[test]
     fn clearing_the_board_is_not_told_what_it_left_behind() {
-        let mut game = Game::new();
-        game.state = GameState::Won;
+        let mut game = started();
+        game.state = GameState::LevelCleared;
         let text = overlay_text(&game);
 
         assert!(text.contains("MAZE CLEARED"), "got:\n{text}");
         assert!(!text.contains("left"), "nothing was left; got:\n{text}");
-        assert!(text.contains("r restart"), "got:\n{text}");
+        // The restart prompt this used to carry is gone on purpose — clearing the
+        // board now leads into the next level rather than ending the game. See
+        // `a_cleared_board_does_not_offer_restart_because_it_carries_on`.
     }
 
     #[test]
     fn the_overlay_popup_is_tall_enough_for_its_own_text() {
         // A hardcoded popup height silently swallows any line added later.
-        for state in [GameState::Won, GameState::GameOver] {
-            let mut game = Game::new();
+        for state in [GameState::LevelCleared, GameState::GameOver] {
+            let mut game = started();
             game.state = state;
-            let lines = end_overlay_lines(&game).expect("ended");
+            let lines = overlay_lines(&game).expect("ended");
             let (w, h) = (required_width(&game), required_height(&game));
             let rendered = render(&game, w, h).join("\n");
             for line in &lines {
@@ -836,5 +906,144 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- v2: the level in the HUD, and the interlude overlays ---------------
+
+    /// A game on `tilemap`, past its READY beat. Rendered wide, because the HUD
+    /// is much wider than a test-sized maze and would otherwise be truncated.
+    fn tiny_playing(tilemap: &str) -> Game {
+        let mut game = Game::from_maze(crate::maze::Maze::parse(tilemap).expect("valid tilemap"));
+        for _ in 0..10_000 {
+            if !game.state.is_interlude() {
+                break;
+            }
+            game.tick();
+        }
+        game
+    }
+
+    /// Wide enough for the whole HUD, tall enough for the maze plus chrome.
+    fn render_wide(game: &Game) -> Vec<String> {
+        render(game, 60, required_height(game))
+    }
+
+    #[test]
+    fn the_hud_names_the_level() {
+        let game = started();
+        let hud_row = &render(&game, required_width(&game), required_height(&game))[0];
+        assert!(hud_row.contains("LEVEL"), "HUD row was {hud_row:?}");
+        assert!(hud_row.contains('1'), "HUD row was {hud_row:?}");
+    }
+
+    #[test]
+    fn the_hud_level_climbs_when_the_board_is_cleared() {
+        let mut game = tiny_playing("#####\n#P.o#\n#####\n");
+        assert!(render_wide(&game)[0].contains("LEVEL 1"));
+
+        // Clear the corridor, then sit out the cleared pause and the next beat.
+        game.queue_turn(crate::maze::Direction::Right);
+        for _ in 0..10_000 {
+            game.tick();
+            if game.level().number == 2 && !game.state.is_interlude() {
+                break;
+            }
+        }
+        assert_eq!(game.level().number, 2, "should have advanced");
+
+        let hud_row = &render_wide(&game)[0];
+        assert!(hud_row.contains("LEVEL 2"), "HUD row was {hud_row:?}");
+    }
+
+    #[test]
+    fn the_ready_beat_is_announced_over_the_board() {
+        let game = Game::new(); // fresh games open on the beat
+        assert_eq!(game.state, GameState::Ready);
+        let text = overlay_text(&game);
+        assert!(text.contains("READY"), "got:\n{text}");
+    }
+
+    #[test]
+    fn the_ready_overlay_names_the_level_you_are_about_to_play() {
+        let game = Game::new();
+        let text = overlay_text(&game);
+        assert!(text.contains("LEVEL 1"), "got:\n{text}");
+    }
+
+    #[test]
+    fn the_ready_overlay_does_not_offer_restart_or_quit() {
+        // Those belong on a screen the game is waiting on the player at, and this
+        // one clears itself.
+        let game = Game::new();
+        let text = overlay_text(&game);
+        assert!(!text.contains("restart"), "got:\n{text}");
+    }
+
+    #[test]
+    fn the_death_pause_draws_no_overlay_at_all() {
+        // The frozen board *is* the feedback — a panel over it would hide the
+        // tile the ghost caught you on, which is the only thing worth seeing.
+        let mut game = started();
+        game.state = GameState::Dying;
+        assert!(
+            overlay_lines(&game).is_none(),
+            "the death beat must leave the board visible"
+        );
+    }
+
+    #[test]
+    fn a_cleared_board_says_which_level_comes_next() {
+        let mut game = started();
+        game.state = GameState::LevelCleared;
+        let text = overlay_text(&game);
+
+        assert!(text.contains("MAZE CLEARED"), "got:\n{text}");
+        assert!(text.contains("LEVEL 2"), "got:\n{text}");
+    }
+
+    #[test]
+    fn a_cleared_board_does_not_offer_restart_because_it_carries_on() {
+        let mut game = started();
+        game.state = GameState::LevelCleared;
+        let text = overlay_text(&game);
+        assert!(!text.contains("restart"), "got:\n{text}");
+    }
+
+    #[test]
+    fn game_over_is_the_only_panel_that_waits_for_the_player() {
+        let mut game = started();
+        game.state = GameState::GameOver;
+        let text = overlay_text(&game);
+        assert!(text.contains("r restart"), "got:\n{text}");
+        assert!(text.contains('q'), "got:\n{text}");
+    }
+
+    #[test]
+    fn the_hud_fits_the_narrowest_board_it_is_drawn_on() {
+        // The regression this pins: adding LEVEL pushed the HUD past the board's
+        // own 56 cells, and a centred Paragraph truncates its tail silently — so
+        // the field that vanished was the power timer, at exactly the moment it
+        // mattered. Worst case: a six-digit score with the timer running.
+        let mut game = started();
+        // Seven digits: the score field pads to six, and a marathon game passes a
+        // million, so the widest realistic score is one digit wider than the pad.
+        game.score = 9_999_000;
+        game.player.pos = Position::new(2, 23);
+        game.player.facing = Direction::Left;
+        game.tick(); // onto the power pellet at (1,23)
+        assert!(game.frightened(), "the timer should be running");
+
+        let width = required_width(&game);
+        let hud_row = &render(&game, width, required_height(&game))[0];
+        assert!(
+            hud_row.contains("POWER"),
+            "the timer must survive at minimum width, row was {hud_row:?}"
+        );
+
+        let used = hud_row.trim().width() as u16;
+        assert!(
+            used + 2 <= width,
+            "leave two cells for a three-digit level: used {used} of {width} in {hud_row:?}"
+        );
     }
 }

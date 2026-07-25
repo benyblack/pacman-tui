@@ -6,14 +6,18 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 
-use pacman_tui::game::{Game, steps_per_second};
+use pacman_tui::game::Game;
 use pacman_tui::maze::Direction;
 use pacman_tui::ui;
 
-/// How long the player spends on one tile. The speeds themselves live in the
-/// game module, because the scatter/chase clock is measured in these steps too.
-fn player_step() -> Duration {
-    Duration::from_secs_f64(1.0 / steps_per_second())
+/// How long the player spends on one tile at this level's speed. The speeds
+/// themselves live in the game module, because the scatter/chase clock is
+/// measured in these steps too.
+///
+/// Re-read every loop rather than sampled once: the player speeds up with the
+/// level, so a step length cached at startup would keep level 1's pace forever.
+fn player_step(game: &Game) -> Duration {
+    Duration::from_secs_f64(1.0 / game.steps_per_second())
 }
 
 fn main() -> io::Result<()> {
@@ -21,9 +25,8 @@ fn main() -> io::Result<()> {
 }
 
 fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
-    let step = player_step();
     let mut game = Game::new();
-    let mut next_step = Instant::now() + step;
+    let mut next_step = Instant::now() + player_step(&game);
 
     loop {
         terminal.draw(|frame| ui::draw(frame, &game))?;
@@ -39,7 +42,7 @@ fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
                         Action::Quit => return Ok(()),
                         Action::Restart => {
                             game.restart();
-                            next_step = Instant::now() + step;
+                            next_step = Instant::now() + player_step(&game);
                         }
                         Action::Turn(dir) => game.queue_turn(dir),
                         Action::Ignore => {}
@@ -52,8 +55,10 @@ fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         if now >= next_step {
             game.tick();
             // Reschedule from now rather than accumulating, so a stalled
-            // terminal cannot bank up a burst of catch-up moves.
-            next_step = now + step;
+            // terminal cannot bank up a burst of catch-up moves. Read *after*
+            // the tick, because the tick is what can change the level, and with
+            // it the step length.
+            next_step = now + player_step(&game);
         }
     }
 }
@@ -134,8 +139,34 @@ mod tests {
     }
 
     #[test]
-    fn the_step_length_matches_the_configured_speed() {
+    fn the_step_length_matches_the_level_one_speed() {
         // 10 tiles/sec base at 80% => 8 tiles/sec => 125ms per tile.
-        assert_eq!(player_step(), Duration::from_millis(125));
+        assert_eq!(player_step(&Game::new()), Duration::from_millis(125));
+    }
+
+    #[test]
+    fn the_step_shortens_as_the_level_speeds_up() {
+        // The whole per-level speed ramp reaches the player through this one
+        // number. A step length sampled once at startup would strand the game at
+        // level 1's pace no matter what the table said.
+        let mut game = Game::from_maze(
+            pacman_tui::maze::Maze::parse("#####\n#P.o#\n#####\n").expect("valid tilemap"),
+        );
+        let level_one = player_step(&game);
+
+        for _ in 0..10_000 {
+            if game.level().number == 5 {
+                break;
+            }
+            game.queue_turn(Direction::Right);
+            game.tick();
+        }
+        assert_eq!(game.level().number, 5, "should have reached level 5");
+
+        let level_five = player_step(&game);
+        assert!(
+            level_five < level_one,
+            "level 5 should tick faster: {level_five:?} vs {level_one:?}"
+        );
     }
 }
